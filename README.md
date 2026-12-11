@@ -95,7 +95,7 @@ are in [doc/autocrop.md](doc/autocrop.md).
 
 ## Flow
 1. Select the root folder containing your mangas or comics. The folders and archives found are listed in the Input Files pane, each with a checkbox.
-2. Uncheck the ones you do not want to process ("Select all" / "Select none" help with long lists). Unchecked items are left completely untouched, even when deleting original files. If an output would take the name of an unchecked item, you are asked whether to overwrite it or skip.
+2. Uncheck the ones you do not want to process ("Select all" / "Select none" help with long lists). Unchecked items are left completely untouched, even when deleting original files. If an output would take the name of an unchecked item, you are asked whether to overwrite it or skip that item.
 3. Configure the processing options: image cropping, splitting mode, reading direction, page exceptions, image rotation, output format, and whether to keep or delete original files.
 4. Review the summary of what will be done in the Process pane.
 5. Click "Start Processing". A real-time progress bar and log show the current status.

@@ -31,7 +31,6 @@ public final class BatchOptions {
     private final Set<String> selectedInputs;
 
     private BatchOptions(Builder b) {
-        selectedInputs = b.selectedInputs;
         rootFolder = b.rootFolder;
         splitMode = b.splitMode;
         japaneseManga = b.japaneseManga;
@@ -49,6 +48,7 @@ public final class BatchOptions {
         useCustomTitle = b.useCustomTitle;
         customTitle = b.customTitle;
         deleteOriginals = b.deleteOriginals;
+        selectedInputs = b.selectedInputs;
     }
 
     public static Builder builder() {

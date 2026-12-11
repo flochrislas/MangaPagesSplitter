@@ -16,10 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deleted, even with *Delete input files after processing*. The one
   exception is explicit: when an output would take the name of an
   unchecked folder or archive, a dialog asks whether to overwrite it or
-  skip that item. Only what
-  is checked when *Start Processing* is clicked is processed: a file
-  that appears in the folder afterwards is ignored until the list is
-  refreshed.
+  skip that item ("Overwrite all" / "Skip all" answer for the rest of
+  the run). Only what is checked when *Start Processing* is clicked is
+  processed: a file that appears in the folder afterwards is ignored
+  until the list is refreshed.
 
 ## [2.3.0] - 2026-09-18
 

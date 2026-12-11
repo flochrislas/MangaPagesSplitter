@@ -24,6 +24,13 @@ public final class BatchResult {
     public final List<Path> deletedInputs = new ArrayList<>();
 
     /**
+     * Existing items that were moved into the run's working folder and could be moved
+     * neither back nor to a backup name. When not empty the working folder is kept, so
+     * these paths stay valid after the run.
+     */
+    public final List<Path> stranded = new ArrayList<>();
+
+    /**
      * Jobs that produced nothing: their folder held no images, or the user chose not
      * to overwrite an unselected item that already had the output's name.
      */

@@ -18,6 +18,7 @@ import javax.swing.event.ChangeListener;
 import java.awt.event.*;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.HashSet;
@@ -75,6 +76,12 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
     private final Set<String> uncheckedInputs = new HashSet<>();
     /** True while a batch runs: the checkboxes and selection buttons are disabled. */
     private boolean inputsLocked = false;
+    /** True when the last attempt to read the root folder failed. */
+    private boolean inputListingFailed = false;
+    /** "Overwrite all" / "Skip all" answer for the current run; null while each collision is still asked. */
+    private Boolean overwriteAnswerForRun = null;
+    /** Names of unchecked items the user agreed to overwrite during the current run. */
+    private final Set<String> overwritesAccepted = new HashSet<>();
     private JTextArea logArea;
     private JProgressBar progressBar;
     private JButton startButton;
@@ -848,12 +855,24 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
                 return;
             }
             if (inputCheckboxes.isEmpty()) {
-                // The list may be stale (folder filled after it was read): look again
+                // The list may be stale (folder filled after it was read): look again, but
+                // never process what the user has not seen listed.
                 updateInputFilesPane();
+                updatePreview();
+                if (!inputCheckboxes.isEmpty()) {
+                    JOptionPane.showMessageDialog(this,
+                        "The folder content has changed and the Input Files list was refreshed.\n"
+                        + "Review the selection, then click Start Processing again.",
+                        "Input files refreshed",
+                        JOptionPane.INFORMATION_MESSAGE);
+                    return;
+                }
             }
             if (selectedInputNames().isEmpty()) {
                 JOptionPane.showMessageDialog(this,
-                    inputCheckboxes.isEmpty()
+                    inputListingFailed
+                        ? "The selected location could not be read. See the Input Files pane."
+                        : inputCheckboxes.isEmpty()
                         ? "No folder or archive to process was found in the selected location."
                         : "Nothing is selected. Check at least one folder or archive in the Input Files list.",
                     "Nothing to process",
@@ -955,19 +974,21 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
     private void updateInputFilesPane() {
         inputListPanel.removeAll();
         inputCheckboxes.clear();
+        inputListingFailed = false;
         inputListPanel.setBackground(UIManager.getColor("List.background"));
         inputListPanel.getParent().setBackground(UIManager.getColor("List.background"));
 
         if (rootFolder.isEmpty()) {
             addInputInfoRow("No folder selected", 0, Font.ITALIC, null);
         } else if (!new File(rootFolder).isDirectory()) {
+            inputListingFailed = true;
             addInputInfoRow("Folder not found or not readable", 0, Font.PLAIN, Color.decode(getErrorColor()));
         } else {
             try {
                 File folder = new File(rootFolder);
                 File[] files = folder.listFiles();
                 Set<String> processable = new HashSet<>();
-                for (java.nio.file.Path input : BatchProcessor.discoverInputs(folder.toPath())) {
+                for (Path input : BatchProcessor.discoverInputs(folder.toPath())) {
                     processable.add(input.getFileName().toString());
                 }
 
@@ -997,6 +1018,7 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
                 // Only a successful listing may forget names: a failed one must not re-check anything
                 uncheckedInputs.retainAll(inputCheckboxes.keySet());
             } catch (IOException | RuntimeException e) {
+                inputListingFailed = true;
                 addInputInfoRow("Error reading folder: " + e.getMessage(), 0, Font.PLAIN,
                     Color.decode(getErrorColor()));
             }
@@ -1348,6 +1370,8 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         appendToLog("Root folder: " + rootFolder);
         
         lastResult = null;
+        overwriteAnswerForRun = null;
+        overwritesAccepted.clear();
         // Freeze the configuration: the worker only ever sees this validated snapshot.
         BatchOptions options = BatchOptions.builder()
             .rootFolder(rootFolder)
@@ -1554,26 +1578,43 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
     /**
      * Called from the processing thread: shows the Overwrite / Skip dialog on the
      * event-dispatch thread and waits for the answer. Anything but an explicit
-     * "Overwrite" (closing the dialog, a cancelled run) means skip.
+     * "Overwrite" (closing the dialog, a cancelled run) means skip. The "all"
+     * choices answer the remaining questions of the run without asking again.
      */
     @Override
-    public boolean confirmOverwrite(String volume, java.nio.file.Path existing) {
+    public boolean confirmOverwrite(String volume, Path existing) {
         boolean[] overwrite = {false};
         try {
             SwingUtilities.invokeAndWait(() -> {
                 if (isCancelled()) {
                     return;
                 }
-                boolean isFolder = existing.toFile().isDirectory();
-                JLabel message = new JLabel("<html>The output of <b>" + escapeHtml(volume) + "</b> would be named <b>"
-                    + escapeHtml(existing.getFileName().toString()) + "</b>,<br>but "
-                    + (isFolder ? "a folder" : "a file") + " with that name already exists and is not selected.<br><br>"
-                    + "Overwrite permanently deletes the existing " + (isFolder ? "folder" : "file") + ".<br>"
-                    + "Skip leaves it untouched and does not process this item.</html>");
-                Object[] choices = {"Overwrite", "Skip"};
-                int choice = JOptionPane.showOptionDialog(this, message, "Name already in use",
-                    JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE, null, choices, choices[1]);
-                overwrite[0] = choice == 0;
+                // Only an item the user saw in the list and unchecked can be offered for
+                // overwriting; anything that turned up since is skipped without asking.
+                if (!uncheckedInputs.contains(existing.getFileName().toString())) {
+                    return;
+                }
+                if (overwriteAnswerForRun == null) {
+                    boolean isFolder = existing.toFile().isDirectory();
+                    JLabel message = new JLabel("<html>The output of <b>" + escapeHtml(volume)
+                        + "</b> would be named <b>" + escapeHtml(existing.getFileName().toString()) + "</b>,<br>but "
+                        + (isFolder ? "a folder" : "a file")
+                        + " with that name already exists and is not selected.<br><br>"
+                        + "Overwrite permanently deletes the existing " + (isFolder ? "folder" : "file") + ".<br>"
+                        + "Skip leaves it untouched and does not process this item.</html>");
+                    Object[] choices = {"Overwrite", "Overwrite all", "Skip", "Skip all"};
+                    int choice = JOptionPane.showOptionDialog(this, message, "Name already in use",
+                        JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE, null, choices, choices[2]);
+                    overwrite[0] = choice == 0 || choice == 1;
+                    if (choice == 1 || choice == 3) {
+                        overwriteAnswerForRun = overwrite[0];
+                    }
+                } else {
+                    overwrite[0] = overwriteAnswerForRun;
+                }
+                if (overwrite[0]) {
+                    overwritesAccepted.add(existing.getFileName().toString());
+                }
             });
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -1698,6 +1739,16 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
             appendToLog(lastResult != null ? lastResult.summary()
                     : "Processing cancelled. No input files were deleted.");
         }
+        // An unchecked item that really was replaced is now a fresh output, listed checked
+        // like the others. One that was not (cancel, failure) stays unchecked.
+        if (lastResult != null) {
+            for (Path output : lastResult.outputs) {
+                // Ignoring case: the replaced item may have been listed under another spelling
+                String name = output.getFileName().toString();
+                overwritesAccepted.stream().filter(name::equalsIgnoreCase).forEach(uncheckedInputs::remove);
+            }
+        }
+        overwritesAccepted.clear();
         resetUIAfterProcessing();
     }
 

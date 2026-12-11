@@ -688,6 +688,265 @@ class BatchProcessorTest {
         assertZipEntries(archive, "001.png");
         assertFalse(Files.exists(root.resolve("book_original.cbz")), "no backup left behind");
         assertFalse(Files.exists(book), "source deleted after publication");
+        assertTrue(r.deletedInputs.contains(archive), "the replaced archive is reported as deleted");
+        assertNoLeftovers();
+    }
+
+    @Test
+    void acceptedOverwriteThatFailsToPublishRestoresTheUnselectedArchive() throws IOException {
+        Path book = folderWithPages("book", 1);
+        Path archive = zipWithPages("book.cbz", "001.png", "002.png");
+        byte[] before = Files.readAllBytes(archive);
+        BatchOptions.Builder o = options();
+        o.deleteOriginals(true);
+        o.selectedInputs(List.of("book"));
+        FakeListener listener = new FakeListener();
+        listener.overwriteAnswer = true;
+        BatchProcessor.beforePublishHook = () -> { throw new IOException("disk full (injected)"); };
+        try {
+            BatchResult r = BatchProcessor.run(o.build(), listener);
+
+            assertFalse(r.isCleanSuccess());
+            assertTrue(r.outputs.isEmpty());
+            assertArrayEquals(before, Files.readAllBytes(archive), "unselected archive restored in place");
+            assertFalse(Files.exists(root.resolve("book_original.cbz")), "no stray backup left behind");
+            assertTrue(Files.isRegularFile(book.resolve("001.png")), "source kept because the job failed");
+            assertTrue(r.deletedInputs.isEmpty());
+            assertNoLeftovers();
+        } finally {
+            BatchProcessor.beforePublishHook = null;
+        }
+    }
+
+    @Test
+    void declinedOverwriteIsReportedAsAWarning() throws IOException {
+        folderWithPages("book", 1);
+        zipWithPages("book.cbz", "001.png");
+        BatchOptions.Builder o = options();
+        o.selectedInputs(List.of("book"));
+
+        BatchResult r = BatchProcessor.run(o.build(), new FakeListener());
+
+        assertEquals(1, r.warnings.size(), "the skip shows up in the summary");
+        assertTrue(r.warnings.get(0).contains("book.cbz"), r.warnings.get(0));
+    }
+
+    @Test
+    void flattenModeKeepsTheTopLevelFolderWhenOneVolumeIsSkipped() throws IOException {
+        Path series = Files.createDirectories(root.resolve("series"));
+        Files.createDirectories(series.resolve("vol1"));
+        writePng(series.resolve("vol1/001.png"));
+        Files.createDirectories(series.resolve("vol2"));
+        writePng(series.resolve("vol2/001.png"));
+        Path existing = zipWithPages("series - vol1.cbz", "a.png", "b.png");
+        byte[] before = Files.readAllBytes(existing);
+        BatchOptions.Builder o = options();
+        o.flattenDirectories(true);
+        o.deleteOriginals(true);
+        o.selectedInputs(List.of("series"));
+
+        BatchResult r = BatchProcessor.run(o.build(), new FakeListener());
+
+        assertEquals(List.of(root.resolve("series - vol2.cbz")), r.outputs);
+        assertEquals(1, r.skipped);
+        assertArrayEquals(before, Files.readAllBytes(existing), "unselected archive untouched");
+        assertTrue(Files.isRegularFile(series.resolve("vol1/001.png")), "folder kept: one volume was skipped");
+        assertTrue(r.deletedInputs.isEmpty());
+        assertNoLeftovers();
+    }
+
+    @Test
+    void cancellingWhileAskedToOverwriteTouchesNothing() throws IOException {
+        Path book = folderWithPages("book", 1);
+        Path archive = zipWithPages("book.cbz", "001.png", "002.png");
+        byte[] before = Files.readAllBytes(archive);
+        BatchOptions.Builder o = options();
+        o.deleteOriginals(true);
+        o.selectedInputs(List.of("book"));
+        FakeListener listener = new FakeListener();
+        listener.cancelWhenAskedToOverwrite = true;
+
+        BatchResult r = BatchProcessor.run(o.build(), listener);
+
+        assertTrue(r.cancelled);
+        assertTrue(r.outputs.isEmpty());
+        assertTrue(r.warnings.isEmpty(), "a cancelled question is not a skip");
+        assertArrayEquals(before, Files.readAllBytes(archive));
+        assertTrue(Files.isRegularFile(book.resolve("001.png")));
+        assertNoLeftovers();
+    }
+
+    @Test
+    void acceptedOverwriteDoesNotDeleteADestinationThatChangedWhileAsked() throws IOException {
+        assertStaleApprovalKeepsTheReplacement(null);
+    }
+
+    @Test
+    void acceptedOverwriteDoesNotDeleteADestinationThatChangedDuringStaging() throws IOException {
+        assertStaleApprovalKeepsTheReplacement("Creating CBZ archive");
+    }
+
+    /** Replaces the confirmed destination at the given moment; the replacement must survive as a backup. */
+    private void assertStaleApprovalKeepsTheReplacement(String logTrigger) throws IOException {
+        folderWithPages("book", 1);
+        Path archive = zipWithPages("book.cbz", "001.png", "002.png");
+        BatchOptions.Builder o = options();
+        o.selectedInputs(List.of("book"));
+        byte[] replacement = "a different file dropped here during the run".getBytes(StandardCharsets.UTF_8);
+        Runnable replace = () -> {
+            try {
+                Files.write(archive, replacement);
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        };
+        FakeListener listener = new FakeListener();
+        listener.overwriteAnswer = true;
+        if (logTrigger == null) {
+            listener.whenAskedToOverwrite = replace;
+        } else {
+            listener.runWhenLogContains(logTrigger, replace);
+        }
+
+        BatchResult r = BatchProcessor.run(o.build(), listener);
+
+        assertZipEntries(archive, "001.png");
+        assertArrayEquals(replacement, Files.readAllBytes(root.resolve("book_original.cbz")),
+                "the replacement is kept, not deleted on a stale approval");
+        assertTrue(r.deletedInputs.isEmpty());
+        assertEquals(1, r.warnings.size(), r.warnings.toString());
+        assertNoLeftovers();
+    }
+
+    @Test
+    void unselectedLinkToASelectedFolderDoesNotMakeThatFolderLookUnselected() throws IOException {
+        Path book = folderWithPages("book", 2);
+        try {
+            Files.createSymbolicLink(root.resolve("link"), book);
+        } catch (IOException | UnsupportedOperationException e) {
+            assumeTrue(false, "symbolic links not available here");
+        }
+        BatchOptions.Builder o = options();
+        o.outputFormat(OutputFormat.FOLDER);       // output path == the selected source folder
+        o.selectedInputs(List.of("book"));
+        FakeListener listener = new FakeListener();
+        listener.overwriteAnswer = true;
+
+        BatchResult r = BatchProcessor.run(o.build(), listener);
+
+        assertTrue(listener.overwriteQuestions.isEmpty(), "the folder is the job's own source, not an unselected item");
+        assertTrue(r.isCleanSuccess(), r.summary());
+        assertTrue(Files.isDirectory(root.resolve("book_original")), "own source kept as backup, as without the link");
+    }
+
+    @Test
+    void itemAwaitingDeletionIsNotParkedUnderAPublicBackupName() throws IOException {
+        folderWithPages("book", 1);
+        Path archive = zipWithPages("book.cbz", "001.png", "002.png");
+        Path publicBackup = root.resolve("book_original.cbz");
+        byte[] foreign = "someone else's file".getBytes(StandardCharsets.UTF_8);
+        BatchOptions.Builder o = options();
+        o.selectedInputs(List.of("book"));
+        FakeListener listener = new FakeListener();
+        listener.overwriteAnswer = true;
+        // Between moving the old archive aside and deleting it, a file takes the backup name.
+        BatchProcessor.beforePublishHook = () -> Files.write(publicBackup, foreign);
+        try {
+            BatchResult r = BatchProcessor.run(o.build(), listener);
+
+            assertTrue(r.isCleanSuccess(), r.summary());
+            assertZipEntries(archive, "001.png");
+            assertArrayEquals(foreign, Files.readAllBytes(publicBackup), "the foreign file is not deleted");
+            assertNoLeftovers();
+        } finally {
+            BatchProcessor.beforePublishHook = null;
+        }
+    }
+
+    @Test
+    void changedDestinationSurvivesWhenNoBackupNameCanBeCreated() throws IOException {
+        // A name long enough that "<name>.cbz.part" still fits but "<name>_original.cbz" does not.
+        String stem = "b".repeat(244);
+        boolean limited;
+        try {
+            Files.write(root.resolve(stem + ".cbz.part"), new byte[0]);
+            Files.delete(root.resolve(stem + ".cbz.part"));
+            try {
+                Files.write(root.resolve(stem + "_original.cbz"), new byte[0]);
+                Files.delete(root.resolve(stem + "_original.cbz"));
+                limited = false;
+            } catch (IOException e) {
+                limited = true;
+            }
+        } catch (IOException | java.nio.file.InvalidPathException e) {
+            limited = false;
+        }
+        assumeTrue(limited, "needs a file system with a 255-character name limit");
+        try {
+            folderWithPages(stem, 1);
+        } catch (IOException e) {
+            assumeTrue(false, "paths this long are not usable here");
+        }
+        Path archive = zipWithPages(stem + ".cbz", "001.png", "002.png");
+        byte[] replacement = "a different file dropped here during the run".getBytes(StandardCharsets.UTF_8);
+        BatchOptions.Builder o = options();
+        o.selectedInputs(List.of(stem));
+        FakeListener listener = new FakeListener();
+        listener.overwriteAnswer = true;
+        listener.runWhenLogContains("Creating CBZ archive", () -> {
+            try {
+                Files.write(archive, replacement);
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        });
+
+        BatchResult r = BatchProcessor.run(o.build(), listener);
+
+        assertFalse(r.isCleanSuccess(), "the output is given up");
+        assertArrayEquals(replacement, Files.readAllBytes(archive), "the changed file is back in place after the run");
+        assertNoLeftovers();
+    }
+
+    @Test
+    void fileArrivingAtTheDestinationDuringPublicationIsNotReplaced() throws IOException {
+        Path book = folderWithPages("book", 1);
+        Path dest = root.resolve("book.cbz");
+        byte[] arrived = "dropped here at the last moment".getBytes(StandardCharsets.UTF_8);
+        BatchOptions.Builder o = options();
+        o.deleteOriginals(true);
+        BatchProcessor.beforePublishHook = () -> Files.write(dest, arrived);
+        try {
+            BatchResult r = BatchProcessor.run(o.build(), new FakeListener());
+
+            assertFalse(r.isCleanSuccess());
+            assertTrue(r.outputs.isEmpty());
+            assertArrayEquals(arrived, Files.readAllBytes(dest), "the newcomer is untouched");
+            assertTrue(Files.isRegularFile(book.resolve("001.png")), "source kept because the job failed");
+            assertNoLeftovers();
+        } finally {
+            BatchProcessor.beforePublishHook = null;
+        }
+    }
+
+    @Test
+    void caseOnlyCollisionWithAnUnselectedArchiveIsAskedUnderItsListedName() throws IOException {
+        Files.write(root.resolve("CaseProbe"), new byte[0]);
+        boolean ignoresCase = Files.exists(root.resolve("caseprobe"));
+        Files.delete(root.resolve("CaseProbe"));
+        assumeTrue(ignoresCase, "needs a file system that ignores case");
+        folderWithPages("book", 1);
+        Path archive = zipWithPages("Book.cbz", "001.png", "002.png");
+        byte[] before = Files.readAllBytes(archive);
+        BatchOptions.Builder o = options();
+        o.selectedInputs(List.of("book"));
+        FakeListener listener = new FakeListener();
+
+        BatchResult r = BatchProcessor.run(o.build(), listener);
+
+        assertEquals(List.of("Book.cbz"), listener.overwriteQuestions, "asked under the listed spelling");
+        assertTrue(r.outputs.isEmpty());
+        assertArrayEquals(before, Files.readAllBytes(archive), "unselected archive untouched");
         assertNoLeftovers();
     }
 
@@ -789,20 +1048,33 @@ class BatchProcessorTest {
 
         void cancelWhenLogContains(String fragment) { this.cancelTrigger = fragment; }
 
+        private String actionTrigger;
+        private Runnable action;
+
+        void runWhenLogContains(String fragment, Runnable action) {
+            this.actionTrigger = fragment;
+            this.action = action;
+        }
+
         @Override public boolean isCancelled() { return cancelled; }
 
         @Override public void log(String message) {
             log.add(message);
             if (cancelTrigger != null && message.contains(cancelTrigger)) cancelled = true;
+            if (actionTrigger != null && message.contains(actionTrigger)) action.run();
         }
 
         @Override public void progress(String status, int percentage) {}
 
         boolean overwriteAnswer = false;
+        boolean cancelWhenAskedToOverwrite = false;
+        Runnable whenAskedToOverwrite;
         final List<String> overwriteQuestions = new ArrayList<>();
 
         @Override public boolean confirmOverwrite(String volume, Path existing) {
             overwriteQuestions.add(existing.getFileName().toString());
+            if (cancelWhenAskedToOverwrite) cancelled = true;
+            if (whenAskedToOverwrite != null) whenAskedToOverwrite.run();
             return overwriteAnswer;
         }
     }
