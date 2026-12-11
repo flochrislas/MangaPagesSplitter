@@ -1,6 +1,8 @@
 package mangapagessplitter;
 
+import java.util.Collection;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Everything the batch engine needs to know about one run. Immutable: build one
@@ -26,6 +28,7 @@ public final class BatchOptions {
     private final boolean useCustomTitle;
     private final String customTitle;
     private final boolean deleteOriginals;
+    private final Set<String> selectedInputs;
 
     private BatchOptions(Builder b) {
         rootFolder = b.rootFolder;
@@ -45,6 +48,7 @@ public final class BatchOptions {
         useCustomTitle = b.useCustomTitle;
         customTitle = b.customTitle;
         deleteOriginals = b.deleteOriginals;
+        selectedInputs = b.selectedInputs;
     }
 
     public static Builder builder() {
@@ -76,6 +80,15 @@ public final class BatchOptions {
     public String customTitle() { return customTitle; }
     /** Delete source folders and archives after their output has been published. */
     public boolean deleteOriginals() { return deleteOriginals; }
+    /**
+     * Names of the root's direct children (folders and archives) to process, or
+     * {@code null} to process everything found. Anything not named is left untouched.
+     */
+    public Set<String> selectedInputs() { return selectedInputs; }
+    /** True when the root's direct child called {@code name} is part of this run. */
+    public boolean includesInput(String name) {
+        return selectedInputs == null || selectedInputs.contains(name);
+    }
 
     /** Mutable staging area; defaults match a fresh UI. */
     public static final class Builder {
@@ -93,6 +106,7 @@ public final class BatchOptions {
         private boolean useCustomTitle = false;
         private String customTitle = "";
         private boolean deleteOriginals = false;
+        private Set<String> selectedInputs = null;
 
         private Builder() {}
 
@@ -117,6 +131,14 @@ public final class BatchOptions {
         public Builder useCustomTitle(boolean v) { useCustomTitle = v; return this; }
         public Builder customTitle(String v) { customTitle = Objects.requireNonNull(v); return this; }
         public Builder deleteOriginals(boolean v) { deleteOriginals = v; return this; }
+        /**
+         * Restricts the run to the named direct children of the root. {@code null}
+         * (the default) processes everything; an empty collection processes nothing.
+         */
+        public Builder selectedInputs(Collection<String> v) {
+            selectedInputs = v == null ? null : Set.copyOf(v);
+            return this;
+        }
 
         /**
          * Validates and freezes the options.

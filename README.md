@@ -31,6 +31,7 @@ check the summary of what will be done, then start.
 - Can split all comics or manga's images vertically in half, and order pages properly.
   - Can skip a number of images at the start and end of the comic or manga.
 - Can process multiple comics or mangas at once, as long as they are in the same directory.
+  - Each folder and archive found has a checkbox, so you can process only some of them.
 - Comics or mangas can be in the form of a folder containing images, RAR, ZIP, CBZ or CBR files.
 - Can automatically detect when to split an image or not, and even preserve special double-page spreads if they are in an otherwise single paged manga.
 - Can automatically rotate double-page spreads 90 degrees clockwise.
@@ -93,11 +94,12 @@ manual value can never over-crop a batch by accident. Implementation details
 are in [doc/autocrop.md](doc/autocrop.md).
 
 ## Flow
-1. Select the root folder containing your mangas or comics. A preview of the files is shown (archives and folders are highlighted in green).
-2. Configure the processing options: image cropping, splitting mode, reading direction, page exceptions, image rotation, output format, and whether to keep or delete original files.
-3. Review the summary of what will be done in the Process pane.
-4. Click "Start Processing". A real-time progress bar and log show the current status.
-5. When processing is complete, a summary is displayed with the number of output files created.
+1. Select the root folder containing your mangas or comics. The folders and archives found are listed in the Input Files pane, each with a checkbox.
+2. Uncheck the ones you do not want to process ("Select all" / "Select none" help with long lists). Unchecked items are left completely untouched, even when deleting original files. If an output would take the name of an unchecked item, you are asked whether to overwrite it or skip that item.
+3. Configure the processing options: image cropping, splitting mode, reading direction, page exceptions, image rotation, output format, and whether to keep or delete original files.
+4. Review the summary of what will be done in the Process pane.
+5. Click "Start Processing". A real-time progress bar and log show the current status.
+6. When processing is complete, a summary is displayed with the number of output files created.
 
 ## Limitations
 - The program cannot handle RAR5 (RAR version 5) files directly. If it encounters this format, it will try to use WinRar or 7-Zip if it finds it on your computer, otherwise it will skip processing it.

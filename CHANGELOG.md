@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Choose which mangas to process** — the *Input Files* pane now lists
+  every folder and archive found in the selected location with a
+  checkbox. Uncheck the ones to leave out; "Select all", "Select none"
+  and "Refresh" buttons and an "N of M selected" counter sit above the
+  list. Unchecked items are never extracted, processed, moved or
+  deleted, even with *Delete input files after processing*. The one
+  exception is explicit: when an output would take the name of an
+  unchecked folder or archive, a dialog asks whether to overwrite it or
+  skip that item ("Overwrite all" / "Skip all" answer for the rest of
+  the run). Only what is checked when *Start Processing* is clicked is
+  processed: a file that appears in the folder afterwards is ignored
+  until the list is refreshed.
+
 ## [2.3.0] - 2026-09-18
 
 ### Added

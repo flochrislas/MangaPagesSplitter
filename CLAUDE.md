@@ -54,14 +54,14 @@ All code lives under the `mangapagessplitter` package (`src/main/java/mangapages
 
 - **`Main`** — Entry point: applies the saved FlatLaf theme and opens the window.
 - **`BatchProcessor`** — Batch orchestration: discovers folders and archives under the root, extracts archives, runs every image through crop → split decision → rotation → split → second-pass autocrop, writes the output (CBZ/CBR/ZIP/RAR/folder) and cleans up. Talks to the UI only through `ProcessingListener`.
-- **`BatchOptions`** — Immutable, validated snapshot of one run's settings, built with `BatchOptions.builder()`. `SplitMode` and `OutputFormat` enums replace the former int/string codes.
-- **`ProcessingListener`** — What the engine needs from its driver: `isCancelled()`, `log()`, `progress()`.
+- **`BatchOptions`** — Immutable, validated snapshot of one run's settings, built with `BatchOptions.builder()`. `selectedInputs` (names of the root's direct children, `null` = all) restricts the run to what the user checked; `BatchProcessor.discoverInputs()` is the single definition of what can be selected. `SplitMode` and `OutputFormat` enums replace the former int/string codes.
+- **`ProcessingListener`** — What the engine needs from its driver: `isCancelled()`, `log()`, `progress()`, and `confirmOverwrite()` (blocks the engine while the user decides whether an output may replace an unselected item of the same name; defaults to never overwriting).
 - **`image.AutoCrop` / `AutoCropResult`** — Smart autocrop: margin trimming and spine detection. Pure image analysis, documented in `doc/autocrop.md`.
 - **`image.PageTransform`** — Manual crop, 90° rotation, double-page split (`doc/autosplit.md`).
 - **`archive.ZipArchive`** — ZIP/CBZ extract and create with `java.util.zip`.
 - **`archive.RarArchive`** — RAR/CBR: junrar extraction with external-tool fallback; RAR creation with ZIP fallback.
 - **`archive.ExternalTools`** — 7-Zip / WinRAR discovery and process execution.
-- **`ui.MangaPagesSplitterUI`** — Swing `JFrame`. Collects configuration, runs `BatchProcessor.processWithUI()` on a `SwingWorker`, implements `ProcessingListener` to show the log and progress bar.
+- **`ui.MangaPagesSplitterUI`** — Swing `JFrame`. Collects configuration, lists the root's folders and archives with a checkbox each, runs `BatchProcessor.run()` on a `SwingWorker`, implements `ProcessingListener` to show the log and progress bar.
 
 Tests are under `src/test/java` mirroring the package layout. `test_images/` holds two real scans used by the autocrop tests (skipped when absent).
 

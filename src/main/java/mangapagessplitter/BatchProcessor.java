@@ -10,11 +10,13 @@ import mangapagessplitter.image.PageTransform;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
-import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -40,7 +42,9 @@ import java.util.zip.ZipFile;
  * from it has been written, verified and moved into place, and never when the run
  * was cancelled.</b> Outputs are staged inside the workspace and moved into the
  * root in one step; an existing destination is renamed to a backup rather than
- * deleted, unless it is the job's own source and the user chose to delete originals.
+ * deleted, unless it is the job's own source and the user chose to delete originals,
+ * or it is an unselected item the user explicitly agreed to overwrite
+ * ({@link ProcessingListener#confirmOverwrite}).
  */
 public class BatchProcessor {
 
@@ -90,20 +94,36 @@ public class BatchProcessor {
             throw new IOException("Root folder does not exist: " + root);
         }
 
+        // Everything the root offers, then the part of it the user kept selected.
+        List<Path> allInputs = discoverInputs(root);
+        List<Path> selected = allInputs.stream()
+                .filter(p -> o.includesInput(p.getFileName().toString()))
+                .toList();
+        if (selected.size() < allInputs.size()) {
+            logMessage("Selection: processing " + selected.size() + " of " + allInputs.size()
+                    + " folders/archives; the others are left untouched.");
+        }
+
         Path workspace = Files.createTempDirectory(root, WORKSPACE_PREFIX);
         try {
             logMessage("Starting extraction of archives...");
-            List<ExtractedArchive> archives = extractAllArchives(root, workspace, result);
+            List<ExtractedArchive> archives = extractAllArchives(
+                    selected.stream().filter(p -> !Files.isDirectory(p)).toList(), workspace, result);
             if (isCancelled()) {
                 result.cancelled = true;
                 logMessage("Processing cancelled by user.");
                 return result;
             }
 
-            List<InputJob> jobs = discoverJobs(root, workspace, archives, o.flattenDirectories());
+            List<InputJob> jobs = discoverJobs(root, selected.stream().filter(Files::isDirectory).toList(),
+                    archives, o.flattenDirectories());
             logMessage("Processing " + jobs.size() + " folder" + (jobs.size() == 1 ? "" : "s") + "...");
 
-            Set<Path> inputPaths = inputPaths(jobs, archives);
+            Set<Path> inputPaths = inputPaths(jobs, allInputs);
+            Set<Path> unselected = allInputs.stream()
+                    .filter(p -> !o.includesInput(p.getFileName().toString()))
+                    .map(Path::normalize)
+                    .collect(Collectors.toSet());
             Set<String> reservedNames = new HashSet<>();
             Map<InputJob, Path> published = new LinkedHashMap<>();
             List<InputJob> failed = new ArrayList<>();
@@ -119,7 +139,8 @@ public class BatchProcessor {
                 try {
                     String outputName = resolveOutputName(job, o, root, reservedNames);
                     logMessage("Processing folder: " + outputName);
-                    Path out = processFolderAndCreateOutput(job, root, workspace, outputName, o, inputPaths, result);
+                    Path out = processFolderAndCreateOutput(job, root, workspace, outputName, o, inputPaths,
+                            unselected, result);
                     if (out != null) {
                         // Record what really happened before looking at the cancel flag: the
                         // output is in place (and its source may already be gone).
@@ -168,26 +189,41 @@ public class BatchProcessor {
             logMessage("Created " + result.outputs.size() + " " + o.outputFormat().plural());
             return result;
         } finally {
-            try {
-                deleteDirectory(workspace);
-            } catch (IOException e) {
-                warn(result, "failed to remove workspace " + workspace + ": " + e.getMessage());
+            if (!result.stranded.isEmpty()) {
+                // It holds the only copy of something the user owns: never delete it.
+                warn(result, "the working folder " + workspace.getFileName()
+                        + " was kept because it still holds files that could not be moved back.");
+            } else {
+                try {
+                    deleteDirectory(workspace);
+                } catch (IOException e) {
+                    warn(result, "failed to remove workspace " + workspace + ": " + e.getMessage());
+                }
             }
         }
     }
 
     // ------------------------------------------------------------------ discovery
 
-    private static List<ExtractedArchive> extractAllArchives(Path root, Path workspace, BatchResult result)
-            throws IOException {
-        List<ExtractedArchive> out = new ArrayList<>();
-        List<Path> archives;
+    /**
+     * The folders and archives directly under {@code root} that a run can process,
+     * sorted by path: every directory (except the engine's own workspaces) and every
+     * regular file with an archive extension. This is the list a UI offers for
+     * selection; {@link BatchOptions#selectedInputs()} refers to these by file name.
+     */
+    public static List<Path> discoverInputs(Path root) throws IOException {
         try (Stream<Path> s = Files.list(root)) {
-            archives = s.filter(Files::isRegularFile)
-                        .filter(p -> isArchiveFile(p.toString()))
-                        .sorted()
-                        .toList();
+            return s.filter(p -> Files.isDirectory(p)
+                            ? !isWorkspaceDir(p)
+                            : Files.isRegularFile(p) && isArchiveFile(p.toString()))
+                    .sorted()
+                    .toList();
         }
+    }
+
+    private static List<ExtractedArchive> extractAllArchives(List<Path> archives, Path workspace,
+                                                             BatchResult result) {
+        List<ExtractedArchive> out = new ArrayList<>();
         if (!archives.isEmpty()) {
             logMessage("Found " + archives.size() + " archives to extract");
         }
@@ -229,18 +265,14 @@ public class BatchProcessor {
         return out;
     }
 
-    private static List<InputJob> discoverJobs(Path root, Path workspace, List<ExtractedArchive> archives,
+    /**
+     * Builds the jobs from the selected user folders directly under the root
+     * ({@code topLevel}) and from the archives that were extracted.
+     */
+    private static List<InputJob> discoverJobs(Path root, List<Path> topLevel, List<ExtractedArchive> archives,
                                                boolean flatten) throws IOException {
         List<InputJob> jobs = new ArrayList<>();
 
-        // User folders directly under the root (never the workspace, nor stale ones).
-        List<Path> topLevel;
-        try (Stream<Path> s = Files.list(root)) {
-            topLevel = s.filter(Files::isDirectory)
-                        .filter(p -> !isWorkspaceDir(p))
-                        .sorted()
-                        .toList();
-        }
         for (Path dir : topLevel) {
             if (flatten) {
                 for (Path leaf : imageFolders(dir)) {
@@ -355,13 +387,18 @@ public class BatchProcessor {
     }
 
     private static Path uniqueBackupPath(Path target) {
+        return uniqueBackupPath(target, Files.isDirectory(target));
+    }
+
+    /** As above for a target that has already been moved away; {@code directory} says what it was. */
+    private static Path uniqueBackupPath(Path target, boolean directory) {
         String fileName = target.getFileName().toString();
-        int dot = Files.isDirectory(target) ? -1 : fileName.lastIndexOf('.');
+        int dot = directory ? -1 : fileName.lastIndexOf('.');
         String stem = dot > 0 ? fileName.substring(0, dot) : fileName;
         String ext = dot > 0 ? fileName.substring(dot) : "";
         Path p = target.resolveSibling(stem + "_original" + ext);
         int n = 2;
-        while (Files.exists(p)) {
+        while (Files.exists(p, LinkOption.NOFOLLOW_LINKS)) {
             p = target.resolveSibling(stem + "_original" + n++ + ext);
         }
         return p;
@@ -371,13 +408,14 @@ public class BatchProcessor {
 
     /**
      * Transforms every image of the job into the workspace, then stages and publishes
-     * the output. Returns the published path, or null when the folder holds no images
-     * or the run was cancelled. Throws when the output could not be produced; in that
+     * the output. Returns the published path, or null when the folder holds no images,
+     * the run was cancelled, or the user declined to overwrite an unselected item that
+     * already has the output's name. Throws when the output could not be produced; in that
      * case nothing in the root has been modified for this job.
      */
     private static Path processFolderAndCreateOutput(InputJob job, Path rootFolder, Path workspace,
                                                      String outputName, BatchOptions o, Set<Path> inputPaths,
-                                                     BatchResult result) throws IOException {
+                                                     Set<Path> unselected, BatchResult result) throws IOException {
         Path folder = job.folder();
         SplitMode splitMode = o.splitMode();
         boolean isJapaneseManga = o.japaneseManga();
@@ -411,6 +449,34 @@ public class BatchProcessor {
 
         int totalImages = imagePaths.size();
         logMessage("Found " + totalImages + " images in " + job.displayName());
+
+        // An unselected folder or archive already has the output's name: the user decides
+        // now, before any work is done, whether it is replaced or this volume is skipped.
+        // The destination is fixed here, once: what is confirmed is what gets published.
+        OutputFormat format = effectiveFormat(o.outputFormat());
+        Path destination = rootFolder.resolve(format == OutputFormat.FOLDER
+                ? outputName : outputName + "." + format.extension());
+        boolean overwriteExisting = false;
+        String confirmedStamp = null;
+        // The existing item under the name it was listed with, which on a file system
+        // that ignores case may be spelled differently from the output.
+        Path existing = unselectedEntryAt(destination, unselected);
+        if (existing != null) {
+            // Taken before asking: the answer is only valid for the item as it was then.
+            confirmedStamp = entryStamp(existing);
+            if (confirmedStamp == null) {
+                throw new IOException("cannot read existing " + existing.getFileName());
+            }
+            if (ui == null || !ui.confirmOverwrite(job.displayName(), existing)) {
+                if (!isCancelled()) {
+                    warn(result, "Skipped " + job.displayName() + ": " + existing.getFileName()
+                            + " already exists and was not selected; it was left untouched.");
+                }
+                return null;
+            }
+            overwriteExisting = true;
+            logMessage("Overwriting unselected " + existing.getFileName() + " as requested.");
+        }
 
         // Output pages are renumbered in reading order: 001.jpg, 002.jpg, ... (a split
         // spread takes two consecutive numbers). This guarantees the reader's order and
@@ -585,26 +651,23 @@ public class BatchProcessor {
             return null;
         }
 
-        if (o.outputFormat() == OutputFormat.FOLDER) {
-            Path finalPath = rootFolder.resolve(outputName);
+        Path finalPath = destination;
+        if (format == OutputFormat.FOLDER) {
             Path staged = Files.createTempDirectory(workspace, "out-");
             for (Path file : processedFiles) {
                 Files.copy(file, staged.resolve(file.getFileName()), StandardCopyOption.REPLACE_EXISTING);
             }
-            publishDirectory(staged, finalPath, job, o.deleteOriginals(), inputPaths, result);
+            publishDirectory(staged, finalPath, job, o.deleteOriginals(), inputPaths, overwriteExisting,
+                    confirmedStamp, result);
             logMessage("Created output folder: " + finalPath.getFileName());
             return finalPath;
         }
 
-        OutputFormat format = o.outputFormat();
-        if (format.needsRar() && ExternalTools.findRarCreator() == null) {
-            OutputFormat fallback = format.fallbackWithoutRar();
-            warn(result, "No WinRAR / rar installed: writing " + fallback
-                    + " instead of " + format + " for " + outputName);
-            format = fallback;
+        if (format != o.outputFormat()) {
+            warn(result, "No WinRAR / rar installed: writing " + format
+                    + " instead of " + o.outputFormat() + " for " + outputName);
         }
         String extension = "." + format.extension();
-        Path finalPath = rootFolder.resolve(outputName + extension);
         Path staged = workspace.resolve(outputName + extension + ".part");
         logMessage("Creating " + format + " archive: " + finalPath.getFileName());
         switch (format) {
@@ -620,7 +683,7 @@ public class BatchProcessor {
             }
             case FOLDER -> throw new IllegalStateException("folder output is handled above");
         }
-        publishFile(staged, finalPath, job, o.deleteOriginals(), result);
+        publishFile(staged, finalPath, job, o.deleteOriginals(), overwriteExisting, confirmedStamp, result);
         return finalPath;
 
         } finally {
@@ -630,6 +693,11 @@ public class BatchProcessor {
                 logMessage("Warning: failed to clean up temp directory: " + e.getMessage());
             }
         }
+    }
+
+    /** The format that will really be written: RAR/CBR degrade to ZIP/CBZ without a RAR tool. */
+    private static OutputFormat effectiveFormat(OutputFormat format) {
+        return format.needsRar() && ExternalTools.findRarCreator() == null ? format.fallbackWithoutRar() : format;
     }
 
     private static String extensionOf(Path image) {
@@ -688,15 +756,19 @@ public class BatchProcessor {
      * job's own source archive and originals are to be deleted, to a temporary backup
      * that is removed only once the output is in place. If the final move fails the
      * original is put back, so no combination of outcomes leaves the user with nothing.
-     * A directory in the way is never touched.
+     * A directory in the way is never touched. With {@code overwriteExisting} (the user
+     * agreed to replace an unselected input of that name) whatever is there is removed
+     * once the output is in place.
      */
     private static void publishFile(Path staged, Path finalPath, InputJob job, boolean deleteOriginals,
+                                    boolean overwriteExisting, String confirmedStamp,
                                     BatchResult result) throws IOException {
-        if (Files.exists(finalPath) && Files.isDirectory(finalPath)) {
+        if (!overwriteExisting && Files.exists(finalPath) && Files.isDirectory(finalPath)) {
             throw new IOException("destination " + finalPath.getFileName() + " is an existing folder");
         }
         boolean ownSource = Files.exists(finalPath) && job.archive() != null && Files.isSameFile(finalPath, job.archive());
-        swapIntoPlace(staged, finalPath, ownSource && deleteOriginals, "archive", result);
+        swapIntoPlace(staged, finalPath, overwriteExisting || (ownSource && deleteOriginals),
+                overwriteExisting ? confirmedStamp : null, "archive", result);
     }
 
     /**
@@ -704,29 +776,61 @@ public class BatchProcessor {
      * {@link #publishFile}: the existing directory is moved aside (kept as a backup, or
      * removed after success when it is the job's own source and originals are to be
      * deleted) and restored if the final move fails. A directory that is another input
-     * of this run is refused.
+     * folder of the root is refused, unless the user agreed to overwrite it
+     * ({@code overwriteExisting}).
      */
     private static void publishDirectory(Path staged, Path finalPath, InputJob job, boolean deleteOriginals,
-                                         Set<Path> inputPaths, BatchResult result) throws IOException {
+                                         Set<Path> inputPaths, boolean overwriteExisting, String confirmedStamp,
+                                         BatchResult result) throws IOException {
         boolean ownSource = Files.exists(finalPath) && job.archive() == null && Files.isSameFile(finalPath, job.folder());
-        if (Files.exists(finalPath) && !ownSource && Files.isDirectory(finalPath)
+        if (Files.exists(finalPath) && !ownSource && !overwriteExisting && Files.isDirectory(finalPath)
                 && inputPaths.contains(finalPath.normalize())) {
-            throw new IOException("destination " + finalPath.getFileName() + " is another input of this run");
+            throw new IOException("destination " + finalPath.getFileName() + " is another input folder");
         }
-        swapIntoPlace(staged, finalPath, ownSource && deleteOriginals, "folder", result);
+        swapIntoPlace(staged, finalPath, overwriteExisting || (ownSource && deleteOriginals),
+                overwriteExisting ? confirmedStamp : null, "folder", result);
     }
 
     /**
      * The one place that touches a destination in the root. Order of operations:
      * existing destination -> backup, staged -> destination, then (only if asked and only
      * after success) backup -> deleted. Any failure of the second step restores the backup.
+     *
+     * <p>{@code confirmedStamp}, when not null, is the {@link #entryStamp} of the item the
+     * user agreed to overwrite. It is compared with what was actually moved aside, so an
+     * item that was replaced or modified since the question is kept as a backup instead
+     * of being deleted on the strength of a stale answer.
      */
-    private static void swapIntoPlace(Path staged, Path finalPath, boolean discardExisting, String kind,
-                                      BatchResult result) throws IOException {
+    private static void swapIntoPlace(Path staged, Path finalPath, boolean discardExisting, String confirmedStamp,
+                                      String kind, BatchResult result) throws IOException {
         Path backup = null;
+        boolean wasDirectory = false;
         if (Files.exists(finalPath)) {
-            backup = uniqueBackupPath(finalPath);
+            wasDirectory = Files.isDirectory(finalPath);
+            // An item that is going to be deleted waits in the private workspace (where the
+            // staged output is), not under a public name that something else could take over.
+            backup = discardExisting
+                    ? Files.createTempDirectory(staged.getParent(), "discard-").resolve(finalPath.getFileName())
+                    : uniqueBackupPath(finalPath);
             Files.move(finalPath, backup);
+            if (discardExisting && confirmedStamp != null && !confirmedStamp.equals(entryStamp(backup))) {
+                discardExisting = false;
+                warn(result, finalPath.getFileName() + " changed after you agreed to overwrite it;"
+                        + " it was not deleted.");
+                try {
+                    backup = moveToPublicBackup(backup, finalPath, wasDirectory);
+                } catch (IOException noBackupName) {
+                    // No backup name available: put it back and give this output up.
+                    try {
+                        Files.move(backup, finalPath);
+                    } catch (IOException stuck) {
+                        strand(backup, result);
+                        noBackupName.addSuppressed(stuck);
+                    }
+                    throw new IOException("could not preserve the changed " + finalPath.getFileName()
+                            + " under a backup name: " + noBackupName.getMessage(), noBackupName);
+                }
+            }
             if (!discardExisting) {
                 logMessage("Preserved existing " + finalPath.getFileName() + " as: " + backup.getFileName());
             }
@@ -739,8 +843,17 @@ public class BatchProcessor {
                     Files.move(backup, finalPath);
                     logMessage("Publication failed; restored original " + kind + ": " + finalPath.getFileName());
                 } catch (IOException restore) {
+                    if (discardExisting) {
+                        // It cannot go back and must not vanish with the workspace.
+                        try {
+                            backup = moveToPublicBackup(backup, finalPath, wasDirectory);
+                        } catch (IOException stuck) {
+                            strand(backup, result);
+                            e.addSuppressed(stuck);
+                        }
+                    }
                     logMessage("Publication failed and the original could not be restored; it is kept as: "
-                            + backup.getFileName());
+                            + backup);
                 }
             }
             throw e;
@@ -750,6 +863,22 @@ public class BatchProcessor {
             result.deletedInputs.add(finalPath);   // the original that lived at this path is gone
             logMessage("Replaced original " + kind + ": " + finalPath.getFileName());
         }
+    }
+
+    /**
+     * Records that an item parked in the workspace could be moved neither back nor to a
+     * backup name. The workspace is then kept at the end of the run, so the item survives.
+     */
+    private static void strand(Path parked, BatchResult result) {
+        result.stranded.add(parked);
+        warn(result, "could not move " + parked.getFileName() + " back into the folder; it is kept in: " + parked);
+    }
+
+    /** Moves an item parked in the workspace to a free "_original" name next to {@code finalPath}. */
+    private static Path moveToPublicBackup(Path parked, Path finalPath, boolean directory) throws IOException {
+        Path target = uniqueBackupPath(finalPath, directory);
+        Files.move(parked, target);
+        return target;
     }
 
     /** Test hook: when set, invoked right before the staged output is moved into the root. */
@@ -764,11 +893,36 @@ public class BatchProcessor {
         if (beforePublishHook != null) {
             beforePublishHook.run();
         }
-        try {
-            Files.move(staged, finalPath, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(staged, finalPath);
+        // The destination was just vacated. Should something land there in the meantime it
+        // must not be replaced: a hard link is the one atomic operation that refuses an
+        // occupied name. Folders, and files where links are unavailable, are moved instead.
+        if (Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                Files.createLink(finalPath, staged);
+                try {
+                    Files.delete(staged);
+                } catch (IOException e) {
+                    // the leftover link goes away with the workspace
+                }
+                return;
+            } catch (FileAlreadyExistsException e) {
+                throw occupied(finalPath);
+            } catch (IOException | UnsupportedOperationException | SecurityException e) {
+                // no hard links here: fall back to a move
+            }
         }
+        // A plain move within the root is a rename that refuses an occupied name: atomically
+        // on Windows, by a check immediately before the rename elsewhere.
+        try {
+            Files.move(staged, finalPath);
+        } catch (FileAlreadyExistsException e) {
+            throw occupied(finalPath);
+        }
+    }
+
+    private static IOException occupied(Path finalPath) {
+        return new IOException("destination " + finalPath.getFileName()
+                + " appeared during publication; nothing was overwritten");
     }
 
     private static void deleteDirectoryOrFile(Path p) throws IOException {
@@ -850,19 +1004,60 @@ public class BatchProcessor {
         }
     }
 
-    /** Every path that belongs to an input of this run: source folders (and their top-level parents) and archives. */
-    private static Set<Path> inputPaths(List<InputJob> jobs, List<ExtractedArchive> archives) {
+    /**
+     * Every path an output must never be published over: the source folders of the jobs
+     * and all folders and archives of the root, including those the user left unselected.
+     */
+    private static Set<Path> inputPaths(List<InputJob> jobs, List<Path> allInputs) {
         Set<Path> set = new HashSet<>();
         for (InputJob job : jobs) {
             if (job.archive() == null) {
                 set.add(job.folder().normalize());
-                if (job.topLevel() != null) set.add(job.topLevel().normalize());
             }
         }
-        for (ExtractedArchive ea : archives) {
-            set.add(ea.archive.normalize());
+        for (Path input : allInputs) {
+            set.add(input.normalize());
         }
         return set;
+    }
+
+    /**
+     * The unselected direct child of the root that {@code destination} would land on, or
+     * null. Entries are matched by name against the root's listing, never through a
+     * link's target or a shared inode: an unselected link to a selected folder must not
+     * make that folder look unselected. When the destination exists but no entry has
+     * exactly its spelling, the file system ignores case and the spelling is ignored too.
+     */
+    private static Path unselectedEntryAt(Path destination, Set<Path> unselected) throws IOException {
+        if (!Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) {
+            return null;
+        }
+        String name = destination.getFileName().toString();
+        boolean exactEntryExists;
+        try (Stream<Path> s = Files.list(destination.getParent())) {
+            exactEntryExists = s.anyMatch(p -> p.getFileName().toString().equals(name));
+        }
+        for (Path p : unselected) {
+            String other = p.getFileName().toString();
+            if (exactEntryExists ? other.equals(name) : other.equalsIgnoreCase(name)) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Fingerprint of a directory entry (links not followed), or null when it cannot be
+     * read. Two different stamps mean the entry was replaced or modified in between.
+     */
+    private static String entryStamp(Path p) {
+        try {
+            BasicFileAttributes a = Files.readAttributes(p, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return a.fileKey() + "|" + a.isDirectory() + "|" + a.size() + "|"
+                    + a.lastModifiedTime().toMillis() + "|" + a.creationTime().toMillis();
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private static boolean samePath(Path a, Path b) {
