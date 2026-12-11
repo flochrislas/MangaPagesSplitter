@@ -23,7 +23,10 @@ public final class BatchResult {
     /** Source folders and archives that were actually deleted (only ever after their output was published). */
     public final List<Path> deletedInputs = new ArrayList<>();
 
-    /** Jobs that produced nothing because their folder held no images. */
+    /**
+     * Jobs that produced nothing: their folder held no images, or the user chose not
+     * to overwrite an unselected item that already had the output's name.
+     */
     public int skipped = 0;
 
     /**

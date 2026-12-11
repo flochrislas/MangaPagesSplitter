@@ -1551,6 +1551,42 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         });
     }
     
+    /**
+     * Called from the processing thread: shows the Overwrite / Skip dialog on the
+     * event-dispatch thread and waits for the answer. Anything but an explicit
+     * "Overwrite" (closing the dialog, a cancelled run) means skip.
+     */
+    @Override
+    public boolean confirmOverwrite(String volume, java.nio.file.Path existing) {
+        boolean[] overwrite = {false};
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                if (isCancelled()) {
+                    return;
+                }
+                boolean isFolder = existing.toFile().isDirectory();
+                JLabel message = new JLabel("<html>The output of <b>" + escapeHtml(volume) + "</b> would be named <b>"
+                    + escapeHtml(existing.getFileName().toString()) + "</b>,<br>but "
+                    + (isFolder ? "a folder" : "a file") + " with that name already exists and is not selected.<br><br>"
+                    + "Overwrite permanently deletes the existing " + (isFolder ? "folder" : "file") + ".<br>"
+                    + "Skip leaves it untouched and does not process this item.</html>");
+                Object[] choices = {"Overwrite", "Skip"};
+                int choice = JOptionPane.showOptionDialog(this, message, "Name already in use",
+                    JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE, null, choices, choices[1]);
+                overwrite[0] = choice == 0;
+            });
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            e.getCause().printStackTrace();
+        }
+        return overwrite[0];
+    }
+
+    private static String escapeHtml(String text) {
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+
     private void appendToLog(String message) {
         SimpleDateFormat sdf = new SimpleDateFormat("HH:mm:ss");
         String timestamp = sdf.format(new Date());

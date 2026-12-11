@@ -605,8 +605,32 @@ class BatchProcessorTest {
     }
 
     @Test
-    void unselectedFolderAtDestinationIsRefusedNotMoved() throws IOException {
+    void unselectedFolderAtDestinationIsSkippedWhenTheUserDeclines() throws IOException {
         Path book = folderWithPages("book", 1);
+        Path other = Files.createDirectories(root.resolve("Other"));
+        Files.write(other.resolve("keep.txt"), "x".getBytes(StandardCharsets.UTF_8));
+        BatchOptions.Builder o = options();
+        o.outputFormat(OutputFormat.FOLDER);
+        o.deleteOriginals(true);
+        o.useCustomTitle(true);
+        o.customTitle("Other");
+        o.selectedInputs(List.of("book"));
+        FakeListener listener = new FakeListener();   // declines by default
+
+        BatchResult r = BatchProcessor.run(o.build(), listener);
+
+        assertEquals(List.of("Other"), listener.overwriteQuestions, "the user is asked once");
+        assertTrue(r.outputs.isEmpty());
+        assertEquals(1, r.skipped);
+        assertTrue(Files.isRegularFile(other.resolve("keep.txt")), "unselected folder untouched");
+        assertFalse(Files.exists(root.resolve("Other_original")), "unselected folder not moved aside");
+        assertTrue(Files.isRegularFile(book.resolve("001.png")), "source kept because nothing was published");
+        assertNoLeftovers();
+    }
+
+    @Test
+    void unselectedFolderAtDestinationIsReplacedWhenTheUserAccepts() throws IOException {
+        folderWithPages("book", 1);
         Path other = Files.createDirectories(root.resolve("Other"));
         Files.write(other.resolve("keep.txt"), "x".getBytes(StandardCharsets.UTF_8));
         BatchOptions.Builder o = options();
@@ -614,32 +638,71 @@ class BatchProcessorTest {
         o.useCustomTitle(true);
         o.customTitle("Other");
         o.selectedInputs(List.of("book"));
+        FakeListener listener = new FakeListener();
+        listener.overwriteAnswer = true;
 
-        BatchResult r = BatchProcessor.run(o.build(), new FakeListener());
+        BatchResult r = BatchProcessor.run(o.build(), listener);
 
-        assertFalse(r.isCleanSuccess(), "publishing over an unselected input must fail");
-        assertTrue(Files.isRegularFile(other.resolve("keep.txt")), "unselected folder untouched");
-        assertFalse(Files.exists(root.resolve("Other_original")), "unselected folder not moved aside");
-        assertTrue(Files.isRegularFile(book.resolve("001.png")));
+        assertTrue(r.isCleanSuccess(), r.summary());
+        assertEquals(List.of(other), r.outputs);
+        assertTrue(Files.isRegularFile(other.resolve("001.png")), "output took the place of the folder");
+        assertFalse(Files.exists(other.resolve("keep.txt")), "old content replaced");
+        assertFalse(Files.exists(root.resolve("Other_original")), "no backup left behind");
         assertNoLeftovers();
     }
 
     @Test
-    void unselectedArchiveAtDestinationIsRefusedNotRenamed() throws IOException {
+    void unselectedArchiveAtDestinationIsSkippedWhenTheUserDeclines() throws IOException {
         Path book = folderWithPages("book", 1);
         Path archive = zipWithPages("book.cbz", "001.png", "002.png");
         byte[] before = Files.readAllBytes(archive);
         BatchOptions.Builder o = options();
         o.deleteOriginals(true);
         o.selectedInputs(List.of("book"));
+        FakeListener listener = new FakeListener();
 
-        BatchResult r = BatchProcessor.run(o.build(), new FakeListener());
+        BatchResult r = BatchProcessor.run(o.build(), listener);
 
-        assertFalse(r.isCleanSuccess(), "publishing over an unselected archive must fail");
+        assertEquals(List.of("book.cbz"), listener.overwriteQuestions);
+        assertTrue(r.outputs.isEmpty());
+        assertEquals(1, r.skipped);
         assertArrayEquals(before, Files.readAllBytes(archive), "unselected archive untouched");
         assertFalse(Files.exists(root.resolve("book_original.cbz")), "unselected archive not moved aside");
-        assertTrue(Files.isRegularFile(book.resolve("001.png")), "source kept because the job failed");
+        assertTrue(Files.isRegularFile(book.resolve("001.png")), "source kept because nothing was published");
         assertNoLeftovers();
+    }
+
+    @Test
+    void unselectedArchiveAtDestinationIsReplacedWhenTheUserAccepts() throws IOException {
+        Path book = folderWithPages("book", 1);
+        Path archive = zipWithPages("book.cbz", "001.png", "002.png");
+        BatchOptions.Builder o = options();
+        o.deleteOriginals(true);
+        o.selectedInputs(List.of("book"));
+        FakeListener listener = new FakeListener();
+        listener.overwriteAnswer = true;
+
+        BatchResult r = BatchProcessor.run(o.build(), listener);
+
+        assertTrue(r.isCleanSuccess(), r.summary());
+        assertZipEntries(archive, "001.png");
+        assertFalse(Files.exists(root.resolve("book_original.cbz")), "no backup left behind");
+        assertFalse(Files.exists(book), "source deleted after publication");
+        assertNoLeftovers();
+    }
+
+    @Test
+    void noQuestionIsAskedWhenNothingCollides() throws IOException {
+        folderWithPages("book", 1);
+        folderWithPages("other", 1);
+        BatchOptions.Builder o = options();
+        o.selectedInputs(List.of("book"));
+        FakeListener listener = new FakeListener();
+
+        BatchResult r = BatchProcessor.run(o.build(), listener);
+
+        assertTrue(r.isCleanSuccess(), r.summary());
+        assertTrue(listener.overwriteQuestions.isEmpty());
     }
 
     // ---- helpers --------------------------------------------------------------
@@ -734,5 +797,13 @@ class BatchProcessorTest {
         }
 
         @Override public void progress(String status, int percentage) {}
+
+        boolean overwriteAnswer = false;
+        final List<String> overwriteQuestions = new ArrayList<>();
+
+        @Override public boolean confirmOverwrite(String volume, Path existing) {
+            overwriteQuestions.add(existing.getFileName().toString());
+            return overwriteAnswer;
+        }
     }
 }

@@ -434,6 +434,21 @@ public class BatchProcessor {
         int totalImages = imagePaths.size();
         logMessage("Found " + totalImages + " images in " + job.displayName());
 
+        // An unselected folder or archive already has the output's name: the user decides
+        // now, before any work is done, whether it is replaced or this volume is skipped.
+        Path destination = rootFolder.resolve(o.outputFormat() == OutputFormat.FOLDER
+                ? outputName : outputName + "." + effectiveFormat(o.outputFormat()).extension());
+        boolean overwriteExisting = false;
+        if (unselected.stream().anyMatch(p -> samePath(p, destination))) {
+            if (ui == null || !ui.confirmOverwrite(job.displayName(), destination)) {
+                logMessage("Skipped " + job.displayName() + ": " + destination.getFileName()
+                        + " already exists and was not selected; it was left untouched.");
+                return null;
+            }
+            overwriteExisting = true;
+            logMessage("Overwriting unselected " + destination.getFileName() + " as requested.");
+        }
+
         // Output pages are renumbered in reading order: 001.jpg, 002.jpg, ... (a split
         // spread takes two consecutive numbers). This guarantees the reader's order and
         // rules out name collisions between sub-folders or with pre-existing "_1" names.
@@ -613,14 +628,14 @@ public class BatchProcessor {
             for (Path file : processedFiles) {
                 Files.copy(file, staged.resolve(file.getFileName()), StandardCopyOption.REPLACE_EXISTING);
             }
-            publishDirectory(staged, finalPath, job, o.deleteOriginals(), inputPaths, result);
+            publishDirectory(staged, finalPath, job, o.deleteOriginals(), inputPaths, overwriteExisting, result);
             logMessage("Created output folder: " + finalPath.getFileName());
             return finalPath;
         }
 
         OutputFormat format = o.outputFormat();
-        if (format.needsRar() && ExternalTools.findRarCreator() == null) {
-            OutputFormat fallback = format.fallbackWithoutRar();
+        OutputFormat fallback = effectiveFormat(format);
+        if (fallback != format) {
             warn(result, "No WinRAR / rar installed: writing " + fallback
                     + " instead of " + format + " for " + outputName);
             format = fallback;
@@ -642,7 +657,7 @@ public class BatchProcessor {
             }
             case FOLDER -> throw new IllegalStateException("folder output is handled above");
         }
-        publishFile(staged, finalPath, job, o.deleteOriginals(), unselected, result);
+        publishFile(staged, finalPath, job, o.deleteOriginals(), overwriteExisting, result);
         return finalPath;
 
         } finally {
@@ -652,6 +667,11 @@ public class BatchProcessor {
                 logMessage("Warning: failed to clean up temp directory: " + e.getMessage());
             }
         }
+    }
+
+    /** The format that will really be written: RAR/CBR degrade to ZIP/CBZ without a RAR tool. */
+    private static OutputFormat effectiveFormat(OutputFormat format) {
+        return format.needsRar() && ExternalTools.findRarCreator() == null ? format.fallbackWithoutRar() : format;
     }
 
     private static String extensionOf(Path image) {
@@ -710,19 +730,17 @@ public class BatchProcessor {
      * job's own source archive and originals are to be deleted, to a temporary backup
      * that is removed only once the output is in place. If the final move fails the
      * original is put back, so no combination of outcomes leaves the user with nothing.
-     * A directory in the way is never touched, and neither is an archive the user left
-     * unselected: it must not even be renamed.
+     * A directory in the way is never touched. With {@code overwriteExisting} (the user
+     * agreed to replace an unselected input of that name) whatever is there is removed
+     * once the output is in place.
      */
     private static void publishFile(Path staged, Path finalPath, InputJob job, boolean deleteOriginals,
-                                    Set<Path> unselected, BatchResult result) throws IOException {
-        if (Files.exists(finalPath) && Files.isDirectory(finalPath)) {
+                                    boolean overwriteExisting, BatchResult result) throws IOException {
+        if (!overwriteExisting && Files.exists(finalPath) && Files.isDirectory(finalPath)) {
             throw new IOException("destination " + finalPath.getFileName() + " is an existing folder");
         }
-        if (unselected.contains(finalPath.normalize())) {
-            throw new IOException("destination " + finalPath.getFileName() + " is an unselected input archive");
-        }
         boolean ownSource = Files.exists(finalPath) && job.archive() != null && Files.isSameFile(finalPath, job.archive());
-        swapIntoPlace(staged, finalPath, ownSource && deleteOriginals, "archive", result);
+        swapIntoPlace(staged, finalPath, overwriteExisting || (ownSource && deleteOriginals), "archive", result);
     }
 
     /**
@@ -730,16 +748,18 @@ public class BatchProcessor {
      * {@link #publishFile}: the existing directory is moved aside (kept as a backup, or
      * removed after success when it is the job's own source and originals are to be
      * deleted) and restored if the final move fails. A directory that is another input
-     * folder of the root, selected for this run or not, is refused.
+     * folder of the root is refused, unless the user agreed to overwrite it
+     * ({@code overwriteExisting}).
      */
     private static void publishDirectory(Path staged, Path finalPath, InputJob job, boolean deleteOriginals,
-                                         Set<Path> inputPaths, BatchResult result) throws IOException {
+                                         Set<Path> inputPaths, boolean overwriteExisting,
+                                         BatchResult result) throws IOException {
         boolean ownSource = Files.exists(finalPath) && job.archive() == null && Files.isSameFile(finalPath, job.folder());
-        if (Files.exists(finalPath) && !ownSource && Files.isDirectory(finalPath)
+        if (Files.exists(finalPath) && !ownSource && !overwriteExisting && Files.isDirectory(finalPath)
                 && inputPaths.contains(finalPath.normalize())) {
             throw new IOException("destination " + finalPath.getFileName() + " is another input folder");
         }
-        swapIntoPlace(staged, finalPath, ownSource && deleteOriginals, "folder", result);
+        swapIntoPlace(staged, finalPath, overwriteExisting || (ownSource && deleteOriginals), "folder", result);
     }
 
     /**
