@@ -17,8 +17,13 @@ import java.awt.*;
 import javax.swing.event.ChangeListener;
 import java.awt.event.*;
 import java.io.File;
+import java.io.IOException;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.prefs.Preferences;
@@ -61,7 +66,15 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
     private JSplitPane mainSplitPane;
 
     // UI components for feedback
-    private JTextPane inputFilesPane;
+    private JPanel inputListPanel;
+    private JButton selectAllButton, selectNoneButton, refreshInputsButton;
+    private JLabel selectionCountLabel;
+    /** One checkbox per folder/archive of the root that the engine can process, keyed by file name. */
+    private final Map<String, JCheckBox> inputCheckboxes = new LinkedHashMap<>();
+    /** Names the user unchecked in the current root; survives a refresh of the list. */
+    private final Set<String> uncheckedInputs = new HashSet<>();
+    /** True while a batch runs: the checkboxes and selection buttons are disabled. */
+    private boolean inputsLocked = false;
     private JTextArea logArea;
     private JProgressBar progressBar;
     private JButton startButton;
@@ -116,6 +129,7 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         createMenuBar();
         layoutComponents();
         wireEvents();
+        updateInputFilesPane();
         updatePreview();
         fitToScreen();
     }
@@ -157,9 +171,7 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
             }
             Preferences.userRoot().node("MangaPagesSplitter")
                     .putBoolean("darkTheme", dark);
-            if (!rootFolder.isEmpty()) {
-                updateInputFilesPane();
-            }
+            updateInputFilesPane();
         });
         viewMenu.add(darkThemeMenuItem);
         menuBar.add(viewMenu);
@@ -288,10 +300,15 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         formatGroup.add(rarFormatRadio);
         formatGroup.add(folderFormatRadio);
         
-        // Preview pane renamed to input files pane
-        inputFilesPane = new JTextPane();
-        inputFilesPane.setEditable(false);
-        inputFilesPane.setContentType("text/html");
+        // Input files: a checkbox per folder/archive, built by updateInputFilesPane()
+        inputListPanel = new JPanel();
+        inputListPanel.setLayout(new BoxLayout(inputListPanel, BoxLayout.Y_AXIS));
+        inputListPanel.setBorder(new EmptyBorder(4, 6, 4, 6));
+        selectAllButton = new JButton("Select all");
+        selectNoneButton = new JButton("Select none");
+        refreshInputsButton = new JButton("Refresh");
+        refreshInputsButton.setToolTipText("Re-read the folder, e.g. after adding or removing files.");
+        selectionCountLabel = new JLabel(" ");
         
         // Log area
         logArea = new JTextArea();
@@ -379,8 +396,19 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         // Right side: input files above the process log, both stretch.
         JPanel inputFilesPanel = createSectionPanel("Input Files");
         inputFilesPanel.setLayout(new BorderLayout());
-        JScrollPane inputFilesScroll = new JScrollPane(inputFilesPane);
-        inputFilesScroll.setMinimumSize(minimumTextPaneSize(inputFilesPane, 4));
+        JPanel selectionBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 2));
+        selectionBar.add(selectAllButton);
+        selectionBar.add(selectNoneButton);
+        selectionBar.add(refreshInputsButton);
+        selectionBar.add(selectionCountLabel);
+        inputFilesPanel.add(selectionBar, BorderLayout.NORTH);
+        // Rows keep their natural height at the top instead of being stretched.
+        JPanel inputListHolder = new JPanel(new BorderLayout());
+        inputListHolder.add(inputListPanel, BorderLayout.NORTH);
+        JScrollPane inputFilesScroll = new JScrollPane(inputListHolder);
+        inputFilesScroll.getVerticalScrollBar().setUnitIncrement(16);
+        inputFilesScroll.setMinimumSize(minimumTextPaneSize(inputListPanel, 4));
+        inputFilesScroll.setPreferredSize(minimumTextPaneSize(inputListPanel, 8));
         inputFilesPanel.add(inputFilesScroll, BorderLayout.CENTER);
 
         JPanel logPanel = createSectionPanel("Process");
@@ -686,7 +714,7 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
                 chooser.setCurrentDirectory(new File(rootFolder));
             }
             if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
-                rootFolder = chooser.getSelectedFile().getAbsolutePath();
+                setRootFolder(chooser.getSelectedFile().getAbsolutePath());
                 rootFolderField.setForeground(UIManager.getColor("TextField.foreground"));
                 rootFolderField.setText(rootFolder);
                 // New source folder: drop the stale run log so updatePreview() can
@@ -695,6 +723,13 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
                 updateInputFilesPane();
                 updatePreview();
             }
+        });
+
+        selectAllButton.addActionListener(e -> setAllInputsSelected(true));
+        selectNoneButton.addActionListener(e -> setAllInputsSelected(false));
+        refreshInputsButton.addActionListener(e -> {
+            updateInputFilesPane();
+            updatePreview();
         });
 
         rootFolderField.addActionListener(e -> applyFolderFieldPath());
@@ -812,7 +847,20 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
                     JOptionPane.WARNING_MESSAGE);
                 return;
             }
-            
+            if (inputCheckboxes.isEmpty()) {
+                // The list may be stale (folder filled after it was read): look again
+                updateInputFilesPane();
+            }
+            if (selectedInputNames().isEmpty()) {
+                JOptionPane.showMessageDialog(this,
+                    inputCheckboxes.isEmpty()
+                        ? "No folder or archive to process was found in the selected location."
+                        : "Nothing is selected. Check at least one folder or archive in the Input Files list.",
+                    "Nothing to process",
+                    JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+
             clearLog(); // Clear log area including preview text
             startProcessing();
         });
@@ -900,92 +948,148 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
     }
 
     /**
-     * Updates the input files pane with the content of the root folder
-     * showing archives and folders that will be processed in green
+     * Rebuilds the input files list from the content of the root folder: one checkbox
+     * per folder or archive the engine can process, other files greyed out. Names the
+     * user unchecked stay unchecked; anything new starts checked.
      */
     private void updateInputFilesPane() {
-        Color fg = UIManager.getColor("TextPane.foreground");
-        Color bg = UIManager.getColor("TextPane.background");
-        String fgHex = String.format("#%02x%02x%02x", fg.getRed(), fg.getGreen(), fg.getBlue());
-        String bgHex = String.format("#%02x%02x%02x", bg.getRed(), bg.getGreen(), bg.getBlue());
-        String bodyStyle = "font-family: Arial; font-size: 12pt; text-align: left; color: " + fgHex + "; background-color: " + bgHex + ";";
+        inputListPanel.removeAll();
+        inputCheckboxes.clear();
+        inputListPanel.setBackground(UIManager.getColor("List.background"));
+        inputListPanel.getParent().setBackground(UIManager.getColor("List.background"));
 
         if (rootFolder.isEmpty()) {
-            inputFilesPane.setText("<html><body style='" + bodyStyle + "'>" +
-                                  "<i>No folder selected</i></body></html>");
-            return;
-        }
-
-        StringBuilder html = new StringBuilder();
-        html.append("<html><body style='").append(bodyStyle).append("'>");
-        
-        try {
-            File folder = new File(rootFolder);
-            File[] files = folder.listFiles();
-            
-            if (files == null || files.length == 0) {
-                html.append("<div style='text-align: left;'><i>Folder is empty</i></div>");
-            } else if (flattenDirectories) {
-                // Flatten mode: show archives at root level + recursive directory tree
-                html.append("<div style='text-align: left;'>");
-                for (File file : files) {
-                    if (isArchiveFile(file.getPath())) {
-                        html.append("<div style='margin: 3px 0;'>");
-                        html.append("<span style='color: ").append(getProcessableColor()).append(";'>");
-                        html.append("📦 <b>").append(file.getName()).append("</b> (Archive)");
-                        html.append("</span>");
-                        html.append("</div>");
-                    }
-                }
-                appendDirectoryTree(html, folder, 0);
-                html.append("</div>");
-            } else {
-                // Normal mode: flat list of direct children
-                java.util.Arrays.sort(files, (f1, f2) -> {
-                    boolean isDir1 = f1.isDirectory();
-                    boolean isDir2 = f2.isDirectory();
-                    boolean isArchive1 = isArchiveFile(f1.getPath());
-                    boolean isArchive2 = isArchiveFile(f2.getPath());
-
-                    if (isDir1 && !isDir2) return -1;
-                    if (!isDir1 && isDir2) return 1;
-                    if (isArchive1 && !isArchive2) return -1;
-                    if (!isArchive1 && isArchive2) return 1;
-                    return f1.getName().compareToIgnoreCase(f2.getName());
-                });
-
-                html.append("<div style='text-align: left;'>");
-
-                for (File file : files) {
-                    String fileName = file.getName();
-                    boolean isArchive = isArchiveFile(file.getPath());
-                    boolean isDirectory = file.isDirectory();
-
-                    html.append("<div style='margin: 3px 0;'>");
-
-                    if (isArchive || isDirectory) {
-                        html.append("<span style='color: ").append(getProcessableColor()).append(";'>");
-                        html.append(isArchive ? "📦 " : "📁 ");
-                        html.append("<b>").append(fileName).append("</b>");
-                        if (isArchive) html.append(" (Archive)");
-                        html.append("</span>");
-                    } else {
-                        html.append("<span style='color: ").append(getIgnoredColor()).append(";'>");
-                        html.append("📄 ").append(fileName);
-                        html.append("</span>");
-                    }
-
-                    html.append("</div>");
+            addInputInfoRow("No folder selected", 0, Font.ITALIC, null);
+        } else if (!new File(rootFolder).isDirectory()) {
+            addInputInfoRow("Folder not found or not readable", 0, Font.PLAIN, Color.decode(getErrorColor()));
+        } else {
+            try {
+                File folder = new File(rootFolder);
+                File[] files = folder.listFiles();
+                Set<String> processable = new HashSet<>();
+                for (java.nio.file.Path input : BatchProcessor.discoverInputs(folder.toPath())) {
+                    processable.add(input.getFileName().toString());
                 }
 
-                html.append("</div>");
+                if (files == null || files.length == 0) {
+                    addInputInfoRow("Folder is empty", 0, Font.ITALIC, null);
+                } else {
+                    // Folders first, then archives, then everything else
+                    java.util.Arrays.sort(files, (f1, f2) -> {
+                        int rank1 = f1.isDirectory() ? 0 : isArchiveFile(f1.getPath()) ? 1 : 2;
+                        int rank2 = f2.isDirectory() ? 0 : isArchiveFile(f2.getPath()) ? 1 : 2;
+                        if (rank1 != rank2) return Integer.compare(rank1, rank2);
+                        return f1.getName().compareToIgnoreCase(f2.getName());
+                    });
+                    for (File file : files) {
+                        if (processable.contains(file.getName())) {
+                            addInputCheckbox(file);
+                            if (flattenDirectories && file.isDirectory()) {
+                                // Flatten mode: show which nested folders become volumes
+                                appendDirectoryTree(file, 1);
+                            }
+                        } else {
+                            addInputInfoRow((file.isDirectory() ? "📁 " : "📄 ") + file.getName(),
+                                0, Font.PLAIN, Color.decode(getIgnoredColor()));
+                        }
+                    }
+                }
+                // Only a successful listing may forget names: a failed one must not re-check anything
+                uncheckedInputs.retainAll(inputCheckboxes.keySet());
+            } catch (IOException | RuntimeException e) {
+                addInputInfoRow("Error reading folder: " + e.getMessage(), 0, Font.PLAIN,
+                    Color.decode(getErrorColor()));
             }
-        } catch (Exception e) {
-            html.append("<div style='text-align: left; color: ").append(getErrorColor()).append(";'>Error reading folder: ").append(e.getMessage()).append("</div>");
         }
-        
-        html.append("</body></html>");
-        inputFilesPane.setText(html.toString());
+
+        updateSelectionControls();
+        inputListPanel.revalidate();
+        inputListPanel.repaint();
+    }
+
+    private void addInputCheckbox(File file) {
+        String name = file.getName();
+        JCheckBox box = new JCheckBox((file.isDirectory() ? "📁 " : "📦 ") + name
+            + (file.isDirectory() ? "" : " (Archive)"), !uncheckedInputs.contains(name));
+        // File names are shown literally, never interpreted as HTML.
+        box.putClientProperty("html.disable", Boolean.TRUE);
+        box.setOpaque(false);
+        box.setFont(box.getFont().deriveFont(Font.BOLD));
+        box.setAlignmentX(LEFT_ALIGNMENT);
+        box.setEnabled(!inputsLocked);
+        styleInputCheckbox(box);
+        box.addActionListener(e -> {
+            if (box.isSelected()) {
+                uncheckedInputs.remove(name);
+            } else {
+                uncheckedInputs.add(name);
+            }
+            styleInputCheckbox(box);
+            updateSelectionControls();
+            updatePreview();
+        });
+        inputCheckboxes.put(name, box);
+        inputListPanel.add(box);
+    }
+
+    private void styleInputCheckbox(JCheckBox box) {
+        box.setForeground(Color.decode(box.isSelected() ? getProcessableColor() : getIgnoredColor()));
+    }
+
+    /** Adds a non-selectable line to the input list. A null colour keeps the default text colour. */
+    private void addInputInfoRow(String text, int indent, int fontStyle, Color colour) {
+        JLabel label = new JLabel(text);
+        label.putClientProperty("html.disable", Boolean.TRUE);
+        label.setFont(label.getFont().deriveFont(fontStyle));
+        if (colour != null) {
+            label.setForeground(colour);
+        }
+        // Lines up with the text of the checkboxes above
+        label.setBorder(new EmptyBorder(2, 4 + indent * 20, 2, 0));
+        label.setAlignmentX(LEFT_ALIGNMENT);
+        inputListPanel.add(label);
+    }
+
+    private void setAllInputsSelected(boolean selected) {
+        for (Map.Entry<String, JCheckBox> entry : inputCheckboxes.entrySet()) {
+            entry.getValue().setSelected(selected);
+            styleInputCheckbox(entry.getValue());
+            if (selected) {
+                uncheckedInputs.remove(entry.getKey());
+            } else {
+                uncheckedInputs.add(entry.getKey());
+            }
+        }
+        updateSelectionControls();
+        updatePreview();
+    }
+
+    /** Names of the checked folders and archives, in display order. */
+    private java.util.List<String> selectedInputNames() {
+        java.util.List<String> names = new java.util.ArrayList<>();
+        for (Map.Entry<String, JCheckBox> entry : inputCheckboxes.entrySet()) {
+            if (entry.getValue().isSelected()) {
+                names.add(entry.getKey());
+            }
+        }
+        return names;
+    }
+
+    private void updateSelectionControls() {
+        boolean usable = !inputCheckboxes.isEmpty() && !inputsLocked;
+        selectAllButton.setEnabled(usable);
+        selectNoneButton.setEnabled(usable);
+        refreshInputsButton.setEnabled(!rootFolder.isEmpty() && !inputsLocked);
+        selectionCountLabel.setText(inputCheckboxes.isEmpty() ? " "
+            : selectedInputNames().size() + " of " + inputCheckboxes.size() + " selected");
+    }
+
+    /** Switches to another source folder; the previous folder's unchecked names do not carry over. */
+    private void setRootFolder(String path) {
+        if (!path.equals(rootFolder)) {
+            uncheckedInputs.clear();
+        }
+        rootFolder = path;
     }
 
     private void applyFolderFieldPath() {
@@ -993,7 +1097,7 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         if (text.isEmpty() || text.equals(rootFolder)) return;
         File dir = new File(text);
         if (dir.isDirectory()) {
-            rootFolder = dir.getAbsolutePath();
+            setRootFolder(dir.getAbsolutePath());
             rootFolderField.setForeground(UIManager.getColor("TextField.foreground"));
             rootFolderField.setText(rootFolder);
             // New source folder: drop the stale run log so updatePreview() can
@@ -1048,31 +1152,21 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         return false;
     }
 
-    private void appendDirectoryTree(StringBuilder html, File dir, int depth) {
+    /** Lists the sub-folders of {@code dir}: bold when they hold images directly, greyed when they hold none. */
+    private void appendDirectoryTree(File dir, int depth) {
         File[] children = dir.listFiles(File::isDirectory);
         if (children == null || children.length == 0) return;
         java.util.Arrays.sort(children, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
 
         for (File child : children) {
-            boolean hasImages = hasDirectImages(child);
-            boolean hasAny = hasAnyImages(child);
-            int marginLeft = depth * 20;
-
-            html.append("<div style='margin: 2px 0; margin-left: ").append(marginLeft).append("px;'>");
-            if (hasImages) {
-                html.append("<span style='color: ").append(getProcessableColor()).append(";'>");
-                html.append("📁 <b>").append(child.getName()).append("</b>");
-                html.append("</span>");
-            } else if (hasAny) {
-                html.append("📁 ").append(child.getName());
+            if (hasDirectImages(child)) {
+                addInputInfoRow("📁 " + child.getName(), depth, Font.BOLD, null);
+            } else if (hasAnyImages(child)) {
+                addInputInfoRow("📁 " + child.getName(), depth, Font.PLAIN, null);
             } else {
-                html.append("<span style='color: ").append(getIgnoredColor()).append(";'>");
-                html.append("📁 ").append(child.getName());
-                html.append("</span>");
+                addInputInfoRow("📁 " + child.getName(), depth, Font.PLAIN, Color.decode(getIgnoredColor()));
             }
-            html.append("</div>");
-
-            appendDirectoryTree(html, child, depth + 1);
+            appendDirectoryTree(child, depth + 1);
         }
     }
 
@@ -1087,6 +1181,11 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
             text.append("Folder: " + rootFolder + "\n");
         }
         
+        if (!inputCheckboxes.isEmpty()) {
+            text.append("Selected inputs: ").append(selectedInputNames().size())
+                .append(" of ").append(inputCheckboxes.size()).append("\n");
+        }
+
         // Flatten mode
         if (flattenDirectories) {
             text.append("Directory mode: Flatten — one output file per nested manga folder\n");
@@ -1156,7 +1255,13 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         
         // What will happen
         text.append("THE PROGRAM WILL:\n");
-        text.append("- Extract all archive files (CBZ, CBR, ZIP, RAR)\n");
+        boolean partialSelection = selectedInputNames().size() < inputCheckboxes.size();
+        if (partialSelection) {
+            text.append("- Process only the folders and archives checked in Input Files\n");
+        }
+        text.append(partialSelection
+            ? "- Extract the selected archive files (CBZ, CBR, ZIP, RAR)\n"
+            : "- Extract all archive files (CBZ, CBR, ZIP, RAR)\n");
         if (flattenDirectories) {
             text.append("- Create one output file per nested manga sub-folder\n");
         }
@@ -1189,7 +1294,9 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         text.append("- Create new ").append(outputFormat.plural()).append(" for each manga\n");
         
         if (deleteOriginals) {
-            text.append("- Delete original archive files and extracted folders\n");
+            text.append(partialSelection
+                ? "- Delete the selected original archive files and folders\n"
+                : "- Delete original archive files and extracted folders\n");
         }
         
         // Only replace the log pane with the settings preview if we're not currently
@@ -1227,6 +1334,10 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         int effectiveCropTop    = manualCrop ? cropTop : 0;
         int effectiveCropBottom = manualCrop ? cropBottom : 0;
         
+        // Only what is checked right now is processed; the engine ignores anything else,
+        // including files that appeared in the folder after the list was built.
+        java.util.List<String> selectedInputs = selectedInputNames();
+
         // Update UI for processing state
         setProcessingState(true);
         clearLog();
@@ -1253,6 +1364,7 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
             .flattenDirectories(flattenDirectories)
             .useCustomTitle(useCustomTitle)
             .customTitle(customTitleField.getText())
+            .selectedInputs(selectedInputs)
             .build();
 
         // Create and start worker thread for background processing
@@ -1372,6 +1484,12 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
             setRotationPanelEnabled(false);
         }
         
+        // The selection is frozen for the duration of the run
+        inputsLocked = processing;
+        for (JCheckBox box : inputCheckboxes.values()) {
+            box.setEnabled(!processing);
+        }
+        updateSelectionControls();
         flattenDirectoriesCheckbox.setEnabled(!processing);
         customTitleCheckbox.setEnabled(!processing);
         customTitleField.setEnabled(!processing && useCustomTitle);

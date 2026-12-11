@@ -90,20 +90,36 @@ public class BatchProcessor {
             throw new IOException("Root folder does not exist: " + root);
         }
 
+        // Everything the root offers, then the part of it the user kept selected.
+        List<Path> allInputs = discoverInputs(root);
+        List<Path> selected = allInputs.stream()
+                .filter(p -> o.includesInput(p.getFileName().toString()))
+                .toList();
+        if (selected.size() < allInputs.size()) {
+            logMessage("Selection: processing " + selected.size() + " of " + allInputs.size()
+                    + " folders/archives; the others are left untouched.");
+        }
+
         Path workspace = Files.createTempDirectory(root, WORKSPACE_PREFIX);
         try {
             logMessage("Starting extraction of archives...");
-            List<ExtractedArchive> archives = extractAllArchives(root, workspace, result);
+            List<ExtractedArchive> archives = extractAllArchives(
+                    selected.stream().filter(p -> !Files.isDirectory(p)).toList(), workspace, result);
             if (isCancelled()) {
                 result.cancelled = true;
                 logMessage("Processing cancelled by user.");
                 return result;
             }
 
-            List<InputJob> jobs = discoverJobs(root, workspace, archives, o.flattenDirectories());
+            List<InputJob> jobs = discoverJobs(root, selected.stream().filter(Files::isDirectory).toList(),
+                    archives, o.flattenDirectories());
             logMessage("Processing " + jobs.size() + " folder" + (jobs.size() == 1 ? "" : "s") + "...");
 
-            Set<Path> inputPaths = inputPaths(jobs, archives);
+            Set<Path> inputPaths = inputPaths(jobs, allInputs);
+            Set<Path> unselected = allInputs.stream()
+                    .filter(p -> !selected.contains(p))
+                    .map(Path::normalize)
+                    .collect(Collectors.toSet());
             Set<String> reservedNames = new HashSet<>();
             Map<InputJob, Path> published = new LinkedHashMap<>();
             List<InputJob> failed = new ArrayList<>();
@@ -119,7 +135,8 @@ public class BatchProcessor {
                 try {
                     String outputName = resolveOutputName(job, o, root, reservedNames);
                     logMessage("Processing folder: " + outputName);
-                    Path out = processFolderAndCreateOutput(job, root, workspace, outputName, o, inputPaths, result);
+                    Path out = processFolderAndCreateOutput(job, root, workspace, outputName, o, inputPaths,
+                            unselected, result);
                     if (out != null) {
                         // Record what really happened before looking at the cancel flag: the
                         // output is in place (and its source may already be gone).
@@ -178,16 +195,25 @@ public class BatchProcessor {
 
     // ------------------------------------------------------------------ discovery
 
-    private static List<ExtractedArchive> extractAllArchives(Path root, Path workspace, BatchResult result)
-            throws IOException {
-        List<ExtractedArchive> out = new ArrayList<>();
-        List<Path> archives;
+    /**
+     * The folders and archives directly under {@code root} that a run can process,
+     * sorted by path: every directory (except the engine's own workspaces) and every
+     * regular file with an archive extension. This is the list a UI offers for
+     * selection; {@link BatchOptions#selectedInputs()} refers to these by file name.
+     */
+    public static List<Path> discoverInputs(Path root) throws IOException {
         try (Stream<Path> s = Files.list(root)) {
-            archives = s.filter(Files::isRegularFile)
-                        .filter(p -> isArchiveFile(p.toString()))
-                        .sorted()
-                        .toList();
+            return s.filter(p -> Files.isDirectory(p)
+                            ? !isWorkspaceDir(p)
+                            : Files.isRegularFile(p) && isArchiveFile(p.toString()))
+                    .sorted()
+                    .toList();
         }
+    }
+
+    private static List<ExtractedArchive> extractAllArchives(List<Path> archives, Path workspace,
+                                                             BatchResult result) {
+        List<ExtractedArchive> out = new ArrayList<>();
         if (!archives.isEmpty()) {
             logMessage("Found " + archives.size() + " archives to extract");
         }
@@ -229,18 +255,14 @@ public class BatchProcessor {
         return out;
     }
 
-    private static List<InputJob> discoverJobs(Path root, Path workspace, List<ExtractedArchive> archives,
+    /**
+     * Builds the jobs from the selected user folders directly under the root
+     * ({@code topLevel}) and from the archives that were extracted.
+     */
+    private static List<InputJob> discoverJobs(Path root, List<Path> topLevel, List<ExtractedArchive> archives,
                                                boolean flatten) throws IOException {
         List<InputJob> jobs = new ArrayList<>();
 
-        // User folders directly under the root (never the workspace, nor stale ones).
-        List<Path> topLevel;
-        try (Stream<Path> s = Files.list(root)) {
-            topLevel = s.filter(Files::isDirectory)
-                        .filter(p -> !isWorkspaceDir(p))
-                        .sorted()
-                        .toList();
-        }
         for (Path dir : topLevel) {
             if (flatten) {
                 for (Path leaf : imageFolders(dir)) {
@@ -377,7 +399,7 @@ public class BatchProcessor {
      */
     private static Path processFolderAndCreateOutput(InputJob job, Path rootFolder, Path workspace,
                                                      String outputName, BatchOptions o, Set<Path> inputPaths,
-                                                     BatchResult result) throws IOException {
+                                                     Set<Path> unselected, BatchResult result) throws IOException {
         Path folder = job.folder();
         SplitMode splitMode = o.splitMode();
         boolean isJapaneseManga = o.japaneseManga();
@@ -620,7 +642,7 @@ public class BatchProcessor {
             }
             case FOLDER -> throw new IllegalStateException("folder output is handled above");
         }
-        publishFile(staged, finalPath, job, o.deleteOriginals(), result);
+        publishFile(staged, finalPath, job, o.deleteOriginals(), unselected, result);
         return finalPath;
 
         } finally {
@@ -688,12 +710,16 @@ public class BatchProcessor {
      * job's own source archive and originals are to be deleted, to a temporary backup
      * that is removed only once the output is in place. If the final move fails the
      * original is put back, so no combination of outcomes leaves the user with nothing.
-     * A directory in the way is never touched.
+     * A directory in the way is never touched, and neither is an archive the user left
+     * unselected: it must not even be renamed.
      */
     private static void publishFile(Path staged, Path finalPath, InputJob job, boolean deleteOriginals,
-                                    BatchResult result) throws IOException {
+                                    Set<Path> unselected, BatchResult result) throws IOException {
         if (Files.exists(finalPath) && Files.isDirectory(finalPath)) {
             throw new IOException("destination " + finalPath.getFileName() + " is an existing folder");
+        }
+        if (unselected.contains(finalPath.normalize())) {
+            throw new IOException("destination " + finalPath.getFileName() + " is an unselected input archive");
         }
         boolean ownSource = Files.exists(finalPath) && job.archive() != null && Files.isSameFile(finalPath, job.archive());
         swapIntoPlace(staged, finalPath, ownSource && deleteOriginals, "archive", result);
@@ -704,14 +730,14 @@ public class BatchProcessor {
      * {@link #publishFile}: the existing directory is moved aside (kept as a backup, or
      * removed after success when it is the job's own source and originals are to be
      * deleted) and restored if the final move fails. A directory that is another input
-     * of this run is refused.
+     * folder of the root, selected for this run or not, is refused.
      */
     private static void publishDirectory(Path staged, Path finalPath, InputJob job, boolean deleteOriginals,
                                          Set<Path> inputPaths, BatchResult result) throws IOException {
         boolean ownSource = Files.exists(finalPath) && job.archive() == null && Files.isSameFile(finalPath, job.folder());
         if (Files.exists(finalPath) && !ownSource && Files.isDirectory(finalPath)
                 && inputPaths.contains(finalPath.normalize())) {
-            throw new IOException("destination " + finalPath.getFileName() + " is another input of this run");
+            throw new IOException("destination " + finalPath.getFileName() + " is another input folder");
         }
         swapIntoPlace(staged, finalPath, ownSource && deleteOriginals, "folder", result);
     }
@@ -850,17 +876,19 @@ public class BatchProcessor {
         }
     }
 
-    /** Every path that belongs to an input of this run: source folders (and their top-level parents) and archives. */
-    private static Set<Path> inputPaths(List<InputJob> jobs, List<ExtractedArchive> archives) {
+    /**
+     * Every path an output must never be published over: the source folders of the jobs
+     * and all folders and archives of the root, including those the user left unselected.
+     */
+    private static Set<Path> inputPaths(List<InputJob> jobs, List<Path> allInputs) {
         Set<Path> set = new HashSet<>();
         for (InputJob job : jobs) {
             if (job.archive() == null) {
                 set.add(job.folder().normalize());
-                if (job.topLevel() != null) set.add(job.topLevel().normalize());
             }
         }
-        for (ExtractedArchive ea : archives) {
-            set.add(ea.archive.normalize());
+        for (Path input : allInputs) {
+            set.add(input.normalize());
         }
         return set;
     }

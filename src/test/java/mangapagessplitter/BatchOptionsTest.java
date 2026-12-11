@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -91,5 +92,23 @@ class BatchOptionsTest {
         assertTrue(SplitMode.WIDE_ONLY.splits());
         assertTrue(SplitMode.ALL.splits());
         assertFalse(SplitMode.NEVER.splits());
+    }
+
+    @Test
+    void everythingIsSelectedByDefault() {
+        BatchOptions o = valid().build();
+        assertNull(o.selectedInputs());
+        assertTrue(o.includesInput("anything"));
+    }
+
+    @Test
+    void selectedInputsAreCopiedAndRestrictTheRun() {
+        java.util.List<String> names = new java.util.ArrayList<>(java.util.List.of("a", "b.cbz"));
+        BatchOptions o = valid().selectedInputs(names).build();
+        names.add("c");
+        assertEquals(java.util.Set.of("a", "b.cbz"), o.selectedInputs());
+        assertTrue(o.includesInput("a"));
+        assertFalse(o.includesInput("c"));
+        assertFalse(valid().selectedInputs(java.util.List.of()).build().includesInput("a"));
     }
 }

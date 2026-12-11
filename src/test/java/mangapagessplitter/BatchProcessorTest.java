@@ -502,6 +502,146 @@ class BatchProcessorTest {
         assertEquals(0x101010, colourOfEntry(root.resolve("series.cbz"), "001.png"), "cover only in series.cbz");
     }
 
+    // ---- selection of inputs ------------------------------------------------------
+
+    @Test
+    void discoverInputsListsFoldersAndArchivesOnly() throws IOException {
+        folderWithPages("book", 1);
+        zipWithPages("vol.cbz", "001.png");
+        Files.write(root.resolve("notes.txt"), "x".getBytes(StandardCharsets.UTF_8));
+        Files.createDirectories(root.resolve(BatchProcessor.WORKSPACE_PREFIX + "stale"));
+
+        List<String> names = BatchProcessor.discoverInputs(root).stream()
+                .map(p -> p.getFileName().toString()).toList();
+
+        assertEquals(List.of("book", "vol.cbz"), names);
+    }
+
+    @Test
+    void onlySelectedInputsAreProcessed() throws IOException {
+        folderWithPages("keep-folder", 1);
+        folderWithPages("do-folder", 1);
+        zipWithPages("keep-archive.zip", "001.png");
+        zipWithPages("do-archive.zip", "001.png");
+        BatchOptions.Builder o = options();
+        o.selectedInputs(List.of("do-folder", "do-archive.zip"));
+        FakeListener listener = new FakeListener();
+
+        BatchResult r = BatchProcessor.run(o.build(), listener);
+
+        assertTrue(r.isCleanSuccess(), r.summary());
+        assertEquals(2, r.outputs.size());
+        assertZipEntries(root.resolve("do-folder.cbz"), "001.png");
+        assertZipEntries(root.resolve("do-archive.cbz"), "001.png");
+        assertFalse(Files.exists(root.resolve("keep-folder.cbz")), "unselected folder not processed");
+        assertFalse(Files.exists(root.resolve("keep-archive.cbz")), "unselected archive not processed");
+        assertTrue(listener.log.stream().noneMatch(l -> l.contains("keep-")), "unselected inputs never touched");
+        assertTrue(listener.log.stream().anyMatch(l -> l.contains("processing 2 of 4")), "selection is logged");
+        assertNoLeftovers();
+    }
+
+    @Test
+    void unselectedInputsSurviveDeleteOriginals() throws IOException {
+        Path keepFolder = folderWithPages("keep-folder", 1);
+        Path doFolder = folderWithPages("do-folder", 1);
+        Path keepArchive = zipWithPages("keep-archive.zip", "001.png");
+        Path doArchive = zipWithPages("do-archive.zip", "001.png");
+        BatchOptions.Builder o = options();
+        o.deleteOriginals(true);
+        o.selectedInputs(List.of("do-folder", "do-archive.zip"));
+
+        BatchResult r = BatchProcessor.run(o.build(), new FakeListener());
+
+        assertTrue(r.isCleanSuccess(), r.summary());
+        assertFalse(Files.exists(doFolder), "selected folder deleted");
+        assertFalse(Files.exists(doArchive), "selected archive deleted");
+        assertTrue(Files.isRegularFile(keepFolder.resolve("001.png")), "unselected folder kept");
+        assertTrue(Files.isRegularFile(keepArchive), "unselected archive kept");
+        assertEquals(2, r.deletedInputs.size());
+        assertNoLeftovers();
+    }
+
+    @Test
+    void flattenModeHonoursTheSelectionOfTopLevelFolders() throws IOException {
+        Files.createDirectories(root.resolve("seriesA/vol1"));
+        writePng(root.resolve("seriesA/vol1/001.png"));
+        Files.createDirectories(root.resolve("seriesB/vol1"));
+        writePng(root.resolve("seriesB/vol1/001.png"));
+        BatchOptions.Builder o = options();
+        o.flattenDirectories(true);
+        o.selectedInputs(List.of("seriesB"));
+
+        BatchResult r = BatchProcessor.run(o.build(), new FakeListener());
+
+        assertTrue(r.isCleanSuccess(), r.summary());
+        assertEquals(List.of(root.resolve("seriesB - vol1.cbz")), r.outputs);
+        assertFalse(Files.exists(root.resolve("seriesA - vol1.cbz")));
+    }
+
+    @Test
+    void emptySelectionProcessesNothing() throws IOException {
+        Path book = folderWithPages("book", 1);
+        BatchOptions.Builder o = options();
+        o.deleteOriginals(true);
+        o.selectedInputs(List.of());
+
+        BatchResult r = BatchProcessor.run(o.build(), new FakeListener());
+
+        assertTrue(r.outputs.isEmpty());
+        assertTrue(Files.isRegularFile(book.resolve("001.png")));
+        assertNoLeftovers();
+    }
+
+    @Test
+    void selectedNameThatNoLongerExistsIsIgnored() throws IOException {
+        folderWithPages("book", 1);
+        BatchOptions.Builder o = options();
+        o.selectedInputs(List.of("book", "gone"));
+
+        BatchResult r = BatchProcessor.run(o.build(), new FakeListener());
+
+        assertTrue(r.isCleanSuccess(), r.summary());
+        assertEquals(1, r.outputs.size());
+    }
+
+    @Test
+    void unselectedFolderAtDestinationIsRefusedNotMoved() throws IOException {
+        Path book = folderWithPages("book", 1);
+        Path other = Files.createDirectories(root.resolve("Other"));
+        Files.write(other.resolve("keep.txt"), "x".getBytes(StandardCharsets.UTF_8));
+        BatchOptions.Builder o = options();
+        o.outputFormat(OutputFormat.FOLDER);
+        o.useCustomTitle(true);
+        o.customTitle("Other");
+        o.selectedInputs(List.of("book"));
+
+        BatchResult r = BatchProcessor.run(o.build(), new FakeListener());
+
+        assertFalse(r.isCleanSuccess(), "publishing over an unselected input must fail");
+        assertTrue(Files.isRegularFile(other.resolve("keep.txt")), "unselected folder untouched");
+        assertFalse(Files.exists(root.resolve("Other_original")), "unselected folder not moved aside");
+        assertTrue(Files.isRegularFile(book.resolve("001.png")));
+        assertNoLeftovers();
+    }
+
+    @Test
+    void unselectedArchiveAtDestinationIsRefusedNotRenamed() throws IOException {
+        Path book = folderWithPages("book", 1);
+        Path archive = zipWithPages("book.cbz", "001.png", "002.png");
+        byte[] before = Files.readAllBytes(archive);
+        BatchOptions.Builder o = options();
+        o.deleteOriginals(true);
+        o.selectedInputs(List.of("book"));
+
+        BatchResult r = BatchProcessor.run(o.build(), new FakeListener());
+
+        assertFalse(r.isCleanSuccess(), "publishing over an unselected archive must fail");
+        assertArrayEquals(before, Files.readAllBytes(archive), "unselected archive untouched");
+        assertFalse(Files.exists(root.resolve("book_original.cbz")), "unselected archive not moved aside");
+        assertTrue(Files.isRegularFile(book.resolve("001.png")), "source kept because the job failed");
+        assertNoLeftovers();
+    }
+
     // ---- helpers --------------------------------------------------------------
 
     private static int colourOfEntry(Path zip, String entry) throws IOException {
