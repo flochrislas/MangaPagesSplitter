@@ -53,11 +53,15 @@ CI builds the JAR + the Windows portable ZIP, extracts the matching CHANGELOG se
 All code lives under the `mangapagessplitter` package (`src/main/java/mangapagessplitter/`):
 
 - **`Main`** — Entry point: applies the saved FlatLaf theme and opens the window.
-- **`BatchProcessor`** — Batch orchestration: discovers folders and archives under the root, extracts archives, runs every image through crop → split decision → rotation → split → second-pass autocrop, writes the output (CBZ/CBR/ZIP/RAR/folder) and cleans up. Talks to the UI only through `ProcessingListener`.
-- **`BatchOptions`** — Immutable, validated snapshot of one run's settings, built with `BatchOptions.builder()`. `selectedInputs` (names of the root's direct children, `null` = all) restricts the run to what the user checked; `BatchProcessor.discoverInputs()` is the single definition of what can be selected. `SplitMode` and `OutputFormat` enums replace the former int/string codes.
+- **`BatchProcessor`** — Batch orchestration: discovers folders and archives under the root, extracts archives, runs every image through crop → split decision → rotation → split → second-pass autocrop → resize, writes the output (CBZ/CBR/ZIP/RAR/folder) and cleans up. Talks to the UI only through `ProcessingListener`.
+- **`BatchOptions`** — Immutable, validated snapshot of one run's settings, built with `BatchOptions.builder()`. `selectedInputs` (names of the root's direct children, `null` = all) restricts the run to what the user checked; `BatchProcessor.discoverInputs()` is the single definition of what can be selected. `resizeHeight` (0 = off), `jpegQuality` and `convertPngToJpeg` drive the resize step. `SplitMode` and `OutputFormat` enums replace the former int/string codes.
 - **`ProcessingListener`** — What the engine needs from its driver: `isCancelled()`, `log()`, `progress()`, and `confirmOverwrite()` (blocks the engine while the user decides whether an output may replace an unselected item of the same name; defaults to never overwriting).
 - **`image.AutoCrop` / `AutoCropResult`** — Smart autocrop: margin trimming and spine detection. Pure image analysis, documented in `doc/autocrop.md`.
 - **`image.PageTransform`** — Manual crop, 90° rotation, double-page split (`doc/autosplit.md`).
+- **`image.PageResize`** — Shrinks a page to a target height, ratio kept, never enlarging. Applied last, to each output page.
+- **`image.GrayPages`** — Package-private: converts gray-only pages stored with a palette, in 1 or 16 bits, or with alpha, to 8-bit grayscale by copying samples (no colour conversion), so resized and converted pages stay single-channel.
+- **`image.PageMetadata`** — EXIF orientation of a JPEG and animated GIF/PNG detection, consulted before a page is rewritten for its size alone.
+- **`image.PageEncoder`** — Writes a page: JPEG at the configured quality (transparency flattened onto white), other formats through `ImageIO`; maps PNG to `.jpg` when conversion is on.
 - **`archive.ZipArchive`** — ZIP/CBZ extract and create with `java.util.zip`.
 - **`archive.RarArchive`** — RAR/CBR: junrar extraction with external-tool fallback; RAR creation with ZIP fallback.
 - **`archive.ExternalTools`** — 7-Zip / WinRAR discovery and process execution.
