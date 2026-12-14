@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Resize pages** — a new *Image Resizing* section shrinks every page
+  taller than a chosen height (presets 1200, 1448, 1680, 1920 and 2400 px,
+  or any height from 400 to 10000 px), always keeping its proportions.
+  Smaller pages are never enlarged, and a page whose resized file would
+  be bigger than the original is kept as it is. Resizing is applied last, so both
+  halves of a split spread end up at the chosen height. The log reports
+  the size of each manga's pages before and after.
+- **JPEG quality** setting (50 to 100 %) for every JPEG page the program
+  rewrites.
+- **Convert PNG pages to JPEG** — optional, with or without resizing;
+  transparent areas become white.
 - **Choose which mangas to process** — the *Input Files* pane now lists
   every folder and archive found in the selected location with a
   checkbox. Uncheck the ones to leave out; "Select all", "Select none"
@@ -20,6 +31,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the run). Only what is checked when *Start Processing* is clicked is
   processed: a file that appears in the folder afterwards is ignored
   until the list is refreshed.
+
+### Changed
+- JPEG pages rewritten by the program (split, cropped, rotated or
+  resized) are now saved at 85 % quality by default instead of Java's
+  implicit 75 %: slightly larger and cleaner. Lower the new *JPEG quality*
+  setting to get the previous sizes.
+
+### Fixed
+- Manual crop margins larger than a page no longer cause that page to be
+  re-encoded: the crop is skipped and the page is copied as it is.
 
 ## [2.3.0] - 2026-09-18
 

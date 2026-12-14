@@ -5,6 +5,9 @@ import mangapagessplitter.archive.RarArchive;
 import mangapagessplitter.archive.ZipArchive;
 import mangapagessplitter.image.AutoCrop;
 import mangapagessplitter.image.AutoCropResult;
+import mangapagessplitter.image.PageEncoder;
+import mangapagessplitter.image.PageMetadata;
+import mangapagessplitter.image.PageResize;
 import mangapagessplitter.image.PageTransform;
 
 import javax.imageio.ImageIO;
@@ -425,6 +428,11 @@ public class BatchProcessor {
         int cropLeft = o.cropLeft(), cropRight = o.cropRight(), cropTop = o.cropTop(), cropBottom = o.cropBottom();
         boolean smartAutoCrop = o.smartAutoCrop();
         int smartAutoCropSensitivity = o.smartAutoCropSensitivity();
+        int resizeHeight = o.resizeHeight();
+        int jpegQuality = o.jpegQuality();
+        boolean convertPngToJpeg = o.convertPngToJpeg();
+        int resizedPages = 0;
+        int keptLargerPages = 0;
 
         List<Path> imagePaths;
         List<Path> processedFiles = new ArrayList<>();
@@ -541,23 +549,27 @@ public class BatchProcessor {
 
                     // Apply cropping in memory
                     if (cropLeft > 0 || cropRight > 0 || cropTop > 0 || cropBottom > 0) {
-                        img = PageTransform.crop(img, cropLeft, cropRight, cropTop, cropBottom,
+                        BufferedImage cropped = PageTransform.crop(img, cropLeft, cropRight, cropTop, cropBottom,
                                 BatchProcessor::logMessage);
-                        modified = true;
+                        // Margins larger than the page are skipped: the page is then untouched.
+                        if (cropped != img) {
+                            img = cropped;
+                            modified = true;
 
-                        // Manual crop shifts the detected gutter coordinate leftward
-                        if (autoSplitX > 0) {
-                            autoSplitX -= cropLeft;
-                            if (autoSplitX <= 0 || autoSplitX >= img.getWidth()) {
-                                autoSplitX = -1;
+                            // Manual crop shifts the detected gutter coordinate leftward
+                            if (autoSplitX > 0) {
+                                autoSplitX -= cropLeft;
+                                if (autoSplitX <= 0 || autoSplitX >= img.getWidth()) {
+                                    autoSplitX = -1;
+                                }
                             }
-                        }
 
-                        // Log only the first few cropped images to avoid flooding the log
-                        if (i < 3) {
-                            logMessage("Cropped image: " + imagePath.getFileName());
-                        } else if (i == 3) {
-                            logMessage("Cropping remaining images...");
+                            // Log only the first few cropped images to avoid flooding the log
+                            if (i < 3) {
+                                logMessage("Cropped image: " + imagePath.getFileName());
+                            } else if (i == 3) {
+                                logMessage("Cropping remaining images...");
+                            }
                         }
                     }
 
@@ -594,6 +606,51 @@ public class BatchProcessor {
                         logMessage("Skipping split for exception image: " + imagePath.getFileName());
                     }
 
+                    String sourceExt = extensionOf(imagePath);
+                    boolean pageResized = false;
+                    // True when shrinking is the only thing done to the page: then the
+                    // original is still a valid output, and is kept if it is the smaller file.
+                    boolean onlyResized = false;
+                    if (!shouldSplit) {
+                        // Resizing comes last, after crop and rotation. A page that is
+                        // already small enough is returned as is and stays unmodified.
+                        boolean resizable = true;
+                        // A PNG page that changes format must be re-encoded even if untouched.
+                        boolean converted = !PageEncoder.outputExtension(sourceExt, convertPngToJpeg)
+                                .equalsIgnoreCase(sourceExt);
+                        if (resizeHeight > 0 && !modified && !converted) {
+                            // The page would be rewritten for its size alone: what a rewrite
+                            // loses (animation frames, EXIF orientation) has to be handled.
+                            if (img.getHeight() > resizeHeight && PageMetadata.isAnimated(imagePath)) {
+                                warn(result, "Animated page not resized, to keep its frames: "
+                                        + imagePath.getFileName());
+                                resizable = false;
+                            } else if (PageEncoder.isJpeg(sourceExt)) {
+                                BufferedImage upright = PageTransform.orient(img,
+                                        PageMetadata.exifOrientation(imagePath));
+                                if (upright != img) {
+                                    // The target applies to the page as displayed; rewritten
+                                    // upright, it no longer needs its orientation tag.
+                                    resizable = upright.getHeight() > resizeHeight;
+                                    if (resizable) {
+                                        img = upright;
+                                    }
+                                }
+                            }
+                        }
+                        BufferedImage resized = resizable ? PageResize.toHeight(img, resizeHeight) : img;
+                        if (resized != img) {
+                            img = resized;
+                            pageResized = true;
+                            onlyResized = !modified;
+                            modified = true;
+                        }
+                        if (converted) {
+                            modified = true;
+                            onlyResized = false;
+                        }
+                    }
+
                     if (shouldSplit) {
                         BufferedImage[] halves = PageTransform.split(img, isJapaneseManga, autoSplitX);
                         String splitDesc = (autoSplitX > 0)
@@ -617,20 +674,38 @@ public class BatchProcessor {
                                 }
                             }
                         }
-                        String ext = extensionOf(imagePath);
+                        // Resizing comes last, so each half ends up at the target height.
+                        int resizedHalves = 0;
+                        for (int hi = 0; hi < halves.length; hi++) {
+                            BufferedImage resized = PageResize.toHeight(halves[hi], resizeHeight);
+                            if (resized != halves[hi]) {
+                                halves[hi] = resized;
+                                resizedHalves++;
+                            }
+                        }
+                        String ext = PageEncoder.outputExtension(sourceExt, convertPngToJpeg);
                         Path firstPage = tempDir.resolve(pageName(++pageSeq[0], pageWidth, ext));
                         Path secondPage = tempDir.resolve(pageName(++pageSeq[0], pageWidth, ext));
 
-                        writeImage(halves[0], ext, firstPage);
-                        writeImage(halves[1], ext, secondPage);
+                        PageEncoder.write(halves[0], ext, jpegQuality, firstPage);
+                        PageEncoder.write(halves[1], ext, jpegQuality, secondPage);
+                        resizedPages += resizedHalves;
 
                         processedFiles.add(firstPage);
                         processedFiles.add(secondPage);
                         logPageNames(i, imagePath, firstPage, secondPage);
                     } else if (modified) {
-                        String ext = extensionOf(imagePath);
+                        String ext = PageEncoder.outputExtension(sourceExt, convertPngToJpeg);
                         Path tempFile = tempDir.resolve(pageName(++pageSeq[0], pageWidth, ext));
-                        writeImage(img, ext, tempFile);
+                        PageEncoder.write(img, ext, jpegQuality, tempFile);
+                        if (onlyResized && Files.size(tempFile) >= Files.size(imagePath)) {
+                            // Fewer pixels but a bigger file (typically a page barely above
+                            // the target, or a compact palette PNG): the original is better.
+                            Files.copy(imagePath, tempFile, StandardCopyOption.REPLACE_EXISTING);
+                            keptLargerPages++;
+                        } else if (pageResized) {
+                            resizedPages++;
+                        }
                         processedFiles.add(tempFile);
                         logPageNames(i, imagePath, tempFile);
                     } else {
@@ -649,6 +724,10 @@ public class BatchProcessor {
         }
         if (isCancelled() || processedFiles.isEmpty()) {
             return null;
+        }
+        if (resizeHeight > 0 || convertPngToJpeg) {
+            logMessage(sizeReport(resizeHeight, resizedPages, keptLargerPages, processedFiles.size(),
+                    totalSize(imagePaths), totalSize(processedFiles)));
         }
 
         Path finalPath = destination;
@@ -728,11 +807,41 @@ public class BatchProcessor {
         }
     }
 
-    /** Writes the image, failing when no encoder exists for {@code format} (e.g. webp). */
-    private static void writeImage(BufferedImage img, String format, Path file) throws IOException {
-        if (!ImageIO.write(img, format, file.toFile())) {
-            throw new IOException("no encoder for ." + format);
+    private static long totalSize(List<Path> files) {
+        long total = 0;
+        for (Path file : files) {
+            try {
+                total += Files.size(file);
+            } catch (IOException e) {
+                // Only feeds the size report: a file that cannot be measured counts for nothing.
+            }
         }
+        return total;
+    }
+
+    /** One log line telling what resizing and re-encoding did to a volume's pages. */
+    static String sizeReport(int resizeHeight, int resizedPages, int keptLargerPages, int totalPages,
+                             long before, long after) {
+        StringBuilder line = new StringBuilder();
+        if (resizeHeight > 0) {
+            line.append("Resized ").append(resizedPages).append(" of ").append(totalPages)
+                .append(" pages to ").append(resizeHeight).append(" px high");
+            if (keptLargerPages > 0) {
+                line.append(" (").append(keptLargerPages)
+                    .append(" left as they were: resizing would have made them larger)");
+            }
+            line.append("; ");
+        }
+        line.append("pages ").append(megabytes(before)).append(" -> ").append(megabytes(after));
+        if (before > 0) {
+            long percent = Math.round((after - before) * 100.0 / before);
+            line.append(" (").append(percent > 0 ? "+" : "").append(percent).append("%)");
+        }
+        return line.toString();
+    }
+
+    private static String megabytes(long bytes) {
+        return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
     }
 
     private static void warn(BatchResult result, String message) {

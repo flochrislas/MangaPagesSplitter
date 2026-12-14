@@ -4,6 +4,8 @@ import java.util.Collection;
 import java.util.Objects;
 import java.util.Set;
 
+import mangapagessplitter.image.PageEncoder;
+
 /**
  * Everything the batch engine needs to know about one run. Immutable: build one
  * with {@link #builder()} when the run starts, so the engine never observes a
@@ -13,6 +15,9 @@ public final class BatchOptions {
 
     public static final int MIN_SENSITIVITY = 1;
     public static final int MAX_SENSITIVITY = 10;
+    /** Smallest and largest page height the resize step accepts, in pixels. */
+    public static final int MIN_RESIZE_HEIGHT = 400;
+    public static final int MAX_RESIZE_HEIGHT = 10000;
 
     private final String rootFolder;
     private final SplitMode splitMode;
@@ -28,6 +33,9 @@ public final class BatchOptions {
     private final boolean useCustomTitle;
     private final String customTitle;
     private final boolean deleteOriginals;
+    private final int resizeHeight;
+    private final int jpegQuality;
+    private final boolean convertPngToJpeg;
     private final Set<String> selectedInputs;
 
     private BatchOptions(Builder b) {
@@ -48,6 +56,9 @@ public final class BatchOptions {
         useCustomTitle = b.useCustomTitle;
         customTitle = b.customTitle;
         deleteOriginals = b.deleteOriginals;
+        resizeHeight = b.resizeHeight;
+        jpegQuality = b.jpegQuality;
+        convertPngToJpeg = b.convertPngToJpeg;
         selectedInputs = b.selectedInputs;
     }
 
@@ -81,6 +92,16 @@ public final class BatchOptions {
     /** Delete source folders and archives after their output has been published. */
     public boolean deleteOriginals() { return deleteOriginals; }
     /**
+     * Height in pixels that taller pages are shrunk to, keeping their ratio; 0 when
+     * pages are not resized. Otherwise between {@link #MIN_RESIZE_HEIGHT} and
+     * {@link #MAX_RESIZE_HEIGHT}.
+     */
+    public int resizeHeight() { return resizeHeight; }
+    /** Quality, in percent, of every JPEG page the engine writes. */
+    public int jpegQuality() { return jpegQuality; }
+    /** Write PNG pages as JPEG (transparency flattened onto white). */
+    public boolean convertPngToJpeg() { return convertPngToJpeg; }
+    /**
      * Names of the root's direct children (folders and archives) to process, or
      * {@code null} to process everything found. Anything not named is left untouched.
      */
@@ -106,6 +127,9 @@ public final class BatchOptions {
         private boolean useCustomTitle = false;
         private String customTitle = "";
         private boolean deleteOriginals = false;
+        private int resizeHeight = 0;
+        private int jpegQuality = PageEncoder.DEFAULT_JPEG_QUALITY;
+        private boolean convertPngToJpeg = false;
         private Set<String> selectedInputs = null;
 
         private Builder() {}
@@ -131,6 +155,10 @@ public final class BatchOptions {
         public Builder useCustomTitle(boolean v) { useCustomTitle = v; return this; }
         public Builder customTitle(String v) { customTitle = Objects.requireNonNull(v); return this; }
         public Builder deleteOriginals(boolean v) { deleteOriginals = v; return this; }
+        /** 0 (the default) leaves page sizes alone. */
+        public Builder resizeHeight(int v) { resizeHeight = v; return this; }
+        public Builder jpegQuality(int v) { jpegQuality = v; return this; }
+        public Builder convertPngToJpeg(boolean v) { convertPngToJpeg = v; return this; }
         /**
          * Restricts the run to the named direct children of the root. {@code null}
          * (the default) processes everything; an empty collection processes nothing.
@@ -144,7 +172,8 @@ public final class BatchOptions {
          * Validates and freezes the options.
          *
          * @throws IllegalArgumentException when the root folder is blank, a count or a
-         *         margin is negative, or the sensitivity is out of range
+         *         margin is negative, or the sensitivity, the resize height or the JPEG
+         *         quality is out of range
          */
         public BatchOptions build() {
             if (rootFolder.isBlank()) {
@@ -159,6 +188,15 @@ public final class BatchOptions {
             if (smartAutoCropSensitivity < MIN_SENSITIVITY || smartAutoCropSensitivity > MAX_SENSITIVITY) {
                 throw new IllegalArgumentException("smartAutoCropSensitivity must be between "
                         + MIN_SENSITIVITY + " and " + MAX_SENSITIVITY + ", got " + smartAutoCropSensitivity);
+            }
+            if (resizeHeight != 0 && (resizeHeight < MIN_RESIZE_HEIGHT || resizeHeight > MAX_RESIZE_HEIGHT)) {
+                throw new IllegalArgumentException("resizeHeight must be 0 or between "
+                        + MIN_RESIZE_HEIGHT + " and " + MAX_RESIZE_HEIGHT + ", got " + resizeHeight);
+            }
+            if (jpegQuality < PageEncoder.MIN_JPEG_QUALITY || jpegQuality > PageEncoder.MAX_JPEG_QUALITY) {
+                throw new IllegalArgumentException("jpegQuality must be between "
+                        + PageEncoder.MIN_JPEG_QUALITY + " and " + PageEncoder.MAX_JPEG_QUALITY
+                        + ", got " + jpegQuality);
             }
             // Smart autocrop and manual margins are exclusive: the engine only ever sees one.
             if (smartAutoCrop) {

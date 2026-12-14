@@ -36,6 +36,8 @@ check the summary of what will be done, then start.
 - Can automatically detect when to split an image or not, and even preserve special double-page spreads if they are in an otherwise single paged manga.
 - Can automatically rotate double-page spreads 90 degrees clockwise.
 - Can crop images before processing, either with fixed margins on all four sides or with **smart autocrop** (see below).
+- Can shrink oversized pages to a chosen height (common presets or any custom height), always keeping their proportions, to save disk space.
+  - JPEG quality is adjustable, and PNG pages can optionally be converted to JPEG.
 - Choose the output format: CBZ, CBR, ZIP, RAR, or a plain folder with images.
 - Choose the reading direction: Japanese (right to left) or Western (left to right).
 - Choose to keep or delete the original input files after processing.
@@ -93,10 +95,36 @@ pixels to remove from each edge. The two modes are exclusive, so a leftover
 manual value can never over-crop a batch by accident. Implementation details
 are in [doc/autocrop.md](doc/autocrop.md).
 
+## Resizing pages
+Scans with a far higher resolution than your reader's screen only waste space.
+Tick **Resize pages taller than** and pick a height (1200, 1448, 1680, 1920 or
+2400 px) or type any height between 400 and 10000 px:
+
+- Every page taller than that is shrunk to that height; the width follows, so
+  nothing is ever stretched or squashed.
+- Pages that are already small enough are never enlarged, and are copied as they
+  are when no other option touches them.
+- If shrinking a page would give a bigger file than the original (it happens
+  with pages barely above the chosen height), the original page is kept.
+- When resizing is the only thing done to a page, animated GIF and PNG pages are
+  left as they are (rewriting them would drop their frames) and photos carrying
+  a rotation tag are resized the way they are displayed. Cropping, splitting,
+  rotating or converting an animated page keeps only its first frame.
+- Resizing is the last step: the two halves of a split spread each end up at the
+  chosen height, and a spread kept whole keeps that height and stays wider.
+- **JPEG quality** (50 to 100 %, default 85) applies to every JPEG page the
+  program rewrites. It weighs as much as the height on the final size: lower it
+  if the result is not small enough.
+- **Convert PNG pages to JPEG** writes PNG pages as JPEG, which is much smaller
+  but lossy. It works with or without resizing.
+
+When resizing or conversion is on, the log shows for each manga the size of its
+pages before and after. To only resize, choose **No split at all**.
+
 ## Flow
 1. Select the root folder containing your mangas or comics. The folders and archives found are listed in the Input Files pane, each with a checkbox.
 2. Uncheck the ones you do not want to process ("Select all" / "Select none" help with long lists). Unchecked items are left completely untouched, even when deleting original files. If an output would take the name of an unchecked item, you are asked whether to overwrite it or skip that item.
-3. Configure the processing options: image cropping, splitting mode, reading direction, page exceptions, image rotation, output format, and whether to keep or delete original files.
+3. Configure the processing options: image cropping, splitting mode, reading direction, page exceptions, image rotation, image resizing, output format, and whether to keep or delete original files.
 4. Review the summary of what will be done in the Process pane.
 5. Click "Start Processing". A real-time progress bar and log show the current status.
 6. When processing is complete, a summary is displayed with the number of output files created.

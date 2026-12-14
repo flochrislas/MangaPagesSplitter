@@ -9,6 +9,7 @@ import mangapagessplitter.BatchResult;
 import mangapagessplitter.OutputFormat;
 import mangapagessplitter.SplitMode;
 import mangapagessplitter.ProcessingListener;
+import mangapagessplitter.image.PageEncoder;
 
 import javax.swing.*;
 import javax.swing.border.*;
@@ -58,6 +59,20 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
     private boolean smartAutoCrop = false;
     private int smartAutoCropSensitivity = 5;
     
+    // Resize options
+    private static final int[] RESIZE_PRESETS = {1200, 1448, 1680, 1920, 2400};
+    private static final String[] RESIZE_PRESET_HINTS = {
+        "compact, phones", "6\" e-readers", "7\" e-readers", "8\" e-readers, tablets",
+        "high quality, large tablets"};
+    private static final int DEFAULT_RESIZE_HEIGHT = 1920;
+    private JCheckBox resizeCheckbox;
+    private JComboBox<Integer> resizeHeightCombo;
+    private JLabel resizeUnitLabel;
+    private JSpinner jpegQualitySpinner;
+    private JCheckBox convertPngCheckbox;
+    /** Last valid height typed or picked; what an invalid entry is reverted to. */
+    private int resizeHeight = DEFAULT_RESIZE_HEIGHT;
+
     // Output format selection
     private JRadioButton cbzFormatRadio, cbrFormatRadio, zipFormatRadio, rarFormatRadio, folderFormatRadio;
     
@@ -246,6 +261,47 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         // Rotation option
         rotateWideImagesCheckbox = new JCheckBox("Rotate wide images 90° clockwise");
         
+        // Resize options
+        resizeCheckbox = new JCheckBox("Resize pages taller than");
+        resizeCheckbox.setToolTipText(
+            "<html>Shrinks every page that is taller than the chosen height, keeping its proportions.<br>"
+            + "Smaller pages are never enlarged. Applied last, after cropping, splitting and rotation.</html>");
+        Integer[] presets = new Integer[RESIZE_PRESETS.length];
+        for (int i = 0; i < presets.length; i++) {
+            presets[i] = RESIZE_PRESETS[i];
+        }
+        resizeHeightCombo = new JComboBox<>(presets);
+        resizeHeightCombo.setEditable(true);
+        resizeHeightCombo.setSelectedItem(DEFAULT_RESIZE_HEIGHT);
+        resizeHeightCombo.setEnabled(false);
+        resizeHeightCombo.setToolTipText("Pick a common page height or type one ("
+            + BatchOptions.MIN_RESIZE_HEIGHT + " to " + BatchOptions.MAX_RESIZE_HEIGHT + " pixels).");
+        resizeHeightCombo.setRenderer(new DefaultListCellRenderer() {
+            private static final long serialVersionUID = 1L;
+            @Override
+            public Component getListCellRendererComponent(JList<?> list, Object value, int index,
+                                                          boolean isSelected, boolean cellHasFocus) {
+                super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
+                for (int i = 0; i < RESIZE_PRESETS.length; i++) {
+                    if (value instanceof Integer height && height == RESIZE_PRESETS[i]) {
+                        setText(height + " px  (" + RESIZE_PRESET_HINTS[i] + ")");
+                    }
+                }
+                return this;
+            }
+        });
+        resizeUnitLabel = new JLabel("px");
+        resizeUnitLabel.setEnabled(false);
+        jpegQualitySpinner = new JSpinner(new SpinnerNumberModel(PageEncoder.DEFAULT_JPEG_QUALITY,
+            PageEncoder.MIN_JPEG_QUALITY, PageEncoder.MAX_JPEG_QUALITY, 1));
+        setSpinnerColumns(jpegQualitySpinner, 3);
+        jpegQualitySpinner.setToolTipText(
+            "Quality of every JPEG page that is rewritten (resized, cropped, split, rotated or converted).");
+        convertPngCheckbox = new JCheckBox("Convert PNG pages to JPEG");
+        convertPngCheckbox.setToolTipText(
+            "<html>Writes PNG pages as JPEG at the quality below: much smaller, but lossy.<br>"
+            + "Transparent areas become white.</html>");
+
         // File deletion options
         ButtonGroup deletionGroup = new ButtonGroup();
         keepFilesRadio = new JRadioButton("Keep input files", true);
@@ -375,6 +431,7 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
             createDirectionSection(),
             createExceptionsSection(),
             createRotationSection(),
+            createResizeSection(),
             createDeletionSection(),
             createNamingSection(),
             createOutputFormatSection()
@@ -500,6 +557,49 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         JPanel section = createSectionPanel("Image Rotation");
         addRow(section, rotateWideImagesCheckbox);
         return section;
+    }
+
+    private JPanel createResizeSection() {
+        JPanel section = createSectionPanel("Image Resizing");
+        JPanel heightRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
+        heightRow.add(resizeCheckbox);
+        heightRow.add(Box.createHorizontalStrut(4));
+        heightRow.add(resizeHeightCombo);
+        heightRow.add(Box.createHorizontalStrut(4));
+        heightRow.add(resizeUnitLabel);
+        addRow(section, heightRow);
+        addRow(section, convertPngCheckbox);
+        JPanel qualityRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
+        qualityRow.add(Box.createHorizontalStrut(4));
+        qualityRow.add(new JLabel("JPEG quality (all rewritten pages):"));
+        qualityRow.add(Box.createHorizontalStrut(6));
+        qualityRow.add(jpegQualitySpinner);
+        qualityRow.add(Box.createHorizontalStrut(4));
+        qualityRow.add(new JLabel("%"));
+        addRow(section, qualityRow);
+        return section;
+    }
+
+    /**
+     * Reads the height typed or picked in the list. An entry that is not a whole
+     * number within the accepted range is replaced by the last valid height.
+     */
+    private int readResizeHeight() {
+        Object entry = resizeHeightCombo.getEditor().getItem();
+        try {
+            int value = Integer.parseInt(String.valueOf(entry).trim());
+            if (value >= BatchOptions.MIN_RESIZE_HEIGHT && value <= BatchOptions.MAX_RESIZE_HEIGHT) {
+                resizeHeight = value;
+            }
+        } catch (NumberFormatException e) {
+            // Not a number: keep the last valid height.
+        }
+        if (!String.valueOf(resizeHeight).equals(String.valueOf(entry))) {
+            // Both calls: selecting the value already selected would leave the typed text in place.
+            resizeHeightCombo.setSelectedItem(resizeHeight);
+            resizeHeightCombo.getEditor().setItem(resizeHeight);
+        }
+        return resizeHeight;
     }
 
     private JPanel createDeletionSection() {
@@ -812,6 +912,27 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
             updatePreview();
         });
         
+        // Resize options
+        resizeCheckbox.addActionListener(e -> {
+            resizeHeightCombo.setEnabled(resizeCheckbox.isSelected());
+            resizeUnitLabel.setEnabled(resizeCheckbox.isSelected());
+            updatePreview();
+        });
+        // Fires when a preset is picked and when a typed height is committed with Enter.
+        resizeHeightCombo.addActionListener(e -> {
+            readResizeHeight();
+            updatePreview();
+        });
+        resizeHeightCombo.getEditor().getEditorComponent().addFocusListener(new FocusAdapter() {
+            @Override
+            public void focusLost(FocusEvent e) {
+                readResizeHeight();
+                updatePreview();
+            }
+        });
+        jpegQualitySpinner.addChangeListener(e -> updatePreview());
+        convertPngCheckbox.addActionListener(e -> updatePreview());
+
         // File deletion options
         keepFilesRadio.addActionListener(e -> {
             deleteOriginals = false;
@@ -1313,6 +1434,22 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
             text.append("- Rotate wide images (width > height) 90° clockwise\n");
         }
         
+        if (resizeCheckbox.isSelected()) {
+            text.append("- Shrink pages taller than ").append(resizeHeight)
+                .append(" px to that height, keeping their proportions\n");
+        }
+        if (convertPngCheckbox.isSelected()) {
+            text.append("- Convert PNG pages to JPEG\n");
+        }
+        // The quality applies to every JPEG page a step rewrites, not only to resized ones.
+        boolean rewritesPages = smartAutoCrop
+            || (manualCropRadio.isSelected() && (cropLeft > 0 || cropRight > 0 || cropTop > 0 || cropBottom > 0))
+            || splitMode.splits() || rotateWideImages
+            || resizeCheckbox.isSelected() || convertPngCheckbox.isSelected();
+        if (rewritesPages) {
+            text.append("- Write rewritten JPEG pages at ").append(jpegQualitySpinner.getValue()).append("% quality\n");
+        }
+
         text.append("- Create new ").append(outputFormat.plural()).append(" for each manga\n");
         
         if (deleteOriginals) {
@@ -1356,6 +1493,9 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         int effectiveCropTop    = manualCrop ? cropTop : 0;
         int effectiveCropBottom = manualCrop ? cropBottom : 0;
         
+        // A height still being typed is committed (or reverted) before it is used.
+        int effectiveResizeHeight = resizeCheckbox.isSelected() ? readResizeHeight() : 0;
+
         // Only what is checked right now is processed; the engine ignores anything else,
         // including files that appeared in the folder after the list was built.
         java.util.List<String> selectedInputs = selectedInputNames();
@@ -1389,6 +1529,9 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
             .useCustomTitle(useCustomTitle)
             .customTitle(customTitleField.getText())
             .selectedInputs(selectedInputs)
+            .resizeHeight(effectiveResizeHeight)
+            .jpegQuality((Integer) jpegQualitySpinner.getValue())
+            .convertPngToJpeg(convertPngCheckbox.isSelected())
             .build();
 
         // Create and start worker thread for background processing
@@ -1520,6 +1663,12 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         keepFilesRadio.setEnabled(!processing);
         deleteFilesRadio.setEnabled(!processing);
         
+        resizeCheckbox.setEnabled(!processing);
+        resizeHeightCombo.setEnabled(!processing && resizeCheckbox.isSelected());
+        resizeUnitLabel.setEnabled(!processing && resizeCheckbox.isSelected());
+        jpegQualitySpinner.setEnabled(!processing);
+        convertPngCheckbox.setEnabled(!processing);
+
         // Cropping controls: radios off while processing, mode controls follow the selected mode
         noCropRadio.setEnabled(!processing);
         smartAutoCropRadio.setEnabled(!processing);

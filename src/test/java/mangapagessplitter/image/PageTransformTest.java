@@ -22,6 +22,58 @@ class PageTransformTest {
         return img;
     }
 
+    /** A 3x2 page whose pixels are numbered, so every orientation can be checked exactly. */
+    private static BufferedImage numbered() {
+        BufferedImage img = new BufferedImage(3, 2, BufferedImage.TYPE_INT_RGB);
+        for (int y = 0; y < 2; y++) {
+            for (int x = 0; x < 3; x++) img.setRGB(x, y, 0xff000000 | (10 * y + x + 1));
+        }
+        return img;
+    }
+
+    private static int at(BufferedImage img, int x, int y) {
+        return img.getRGB(x, y) & 0xffffff;
+    }
+
+    @Test
+    void orientationOneAndUnknownValuesLeaveThePageAlone() {
+        BufferedImage img = numbered();
+        assertSame(img, PageTransform.orient(img, 1));
+        assertSame(img, PageTransform.orient(img, 0));
+        assertSame(img, PageTransform.orient(img, 9));
+    }
+
+    @Test
+    void everyExifOrientationIsRedrawnUpright() {
+        // Stored pixels: row 0 = 1 2 3, row 1 = 11 12 13. Checked: top-left and bottom-right.
+        int[][] expected = {
+            {2, 3, 2, 3, 11},     // mirrored left-right
+            {3, 3, 2, 13, 1},     // upside down
+            {4, 3, 2, 11, 3},     // mirrored top-bottom
+            {5, 2, 3, 1, 13},     // transposed
+            {6, 2, 3, 11, 3},     // rotated 90 degrees clockwise
+            {7, 2, 3, 13, 1},     // transverse
+            {8, 2, 3, 3, 11},     // rotated 90 degrees counter-clockwise
+        };
+        for (int[] e : expected) {
+            BufferedImage out = PageTransform.orient(numbered(), e[0]);
+            assertEquals(e[1], out.getWidth(), "width for orientation " + e[0]);
+            assertEquals(e[2], out.getHeight(), "height for orientation " + e[0]);
+            assertEquals(e[3], at(out, 0, 0), "top-left for orientation " + e[0]);
+            assertEquals(e[4], at(out, out.getWidth() - 1, out.getHeight() - 1),
+                    "bottom-right for orientation " + e[0]);
+        }
+    }
+
+    @Test
+    void orientingKeepsGrayscale() {
+        BufferedImage gray = new BufferedImage(3, 2, BufferedImage.TYPE_BYTE_GRAY);
+        gray.getRaster().setSample(0, 0, 0, 128);
+        BufferedImage out = PageTransform.orient(gray, 6);
+        assertEquals(BufferedImage.TYPE_BYTE_GRAY, out.getType());
+        assertEquals(128, out.getRaster().getSample(1, 0, 0));
+    }
+
     @Test
     void japaneseSplitReturnsRightHalfFirst() {
         BufferedImage[] halves = PageTransform.split(twoColourSpread(200, 100), true, -1);
