@@ -45,7 +45,13 @@ jobs:
           TAG: ${{ github.ref_name }}   # via env so the tag can't inject shell
         run: |
           version="${TAG#v}"
-          pom_version="$(mvn -q -ntp help:evaluate -Dexpression=project.version -DforceStdout)"
+          # Quiet mode so that the output is the version alone. When Maven itself fails
+          # (plugin download, broken pom), what it printed is its error: show it.
+          if ! pom_version="$(mvn -q -ntp help:evaluate -Dexpression=project.version -DforceStdout)"; then
+            echo "::error::Could not read the version from pom.xml; Maven's output follows."
+            printf '%s\n' "$pom_version"
+            exit 1
+          fi
           if [ "$pom_version" != "$version" ]; then
             echo "::error::pom.xml version ($pom_version) does not match tag ($TAG). Bump pom.xml before tagging."
             exit 1
