@@ -39,6 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   setting to get the previous sizes.
 
 ### Fixed
+- **Pasting a path into the Location field now loads it right away.**
+  Before, the folder was only read after pressing Enter or moving to
+  another control; clicking on an empty part of the window did nothing
+  and the *Input Files* pane kept saying "No folder selected". A typed
+  path is now also applied by a click anywhere outside the field, and
+  a path copied with quotes around it (Windows "Copy as path") is
+  accepted.
+- The Location field is read-only while a batch is running, like the
+  Browse button: typing a new path during a run no longer swaps the
+  *Input Files* list under the running batch.
 - Manual crop margins larger than a page no longer cause that page to be
   re-encoded: the crop is skipped and the page is copied as it is.
 

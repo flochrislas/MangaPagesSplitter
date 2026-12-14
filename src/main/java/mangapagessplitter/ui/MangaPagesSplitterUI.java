@@ -839,10 +839,24 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
             updatePreview();
         });
 
-        rootFolderField.addActionListener(e -> applyFolderFieldPath());
+        rootFolderField.addActionListener(e -> applyFolderFieldPath(true));
         rootFolderField.addFocusListener(new FocusAdapter() {
-            @Override public void focusLost(FocusEvent e) { applyFolderFieldPath(); }
+            @Override public void focusLost(FocusEvent e) { applyFolderFieldPath(true); }
         });
+        // A pasted or dropped path is complete as it arrives: load it without waiting for
+        // Enter. Typed text is applied on Enter or on leaving the field. The path is applied
+        // once the transfer is over, and stays quiet if the text is not a folder (yet).
+        rootFolderField.setTransferHandler(new ImportNotifier(rootFolderField.getTransferHandler(),
+            () -> SwingUtilities.invokeLater(() -> applyFolderFieldPath(false))));
+        // Clicking a label or an empty area does not move the keyboard focus, so the
+        // field would keep an unapplied path: any click elsewhere in the window applies it.
+        Toolkit.getDefaultToolkit().addAWTEventListener(event -> {
+            if (event.getID() == MouseEvent.MOUSE_PRESSED && event.getSource() instanceof Component clicked
+                    && clicked != rootFolderField && rootFolderField.isFocusOwner()
+                    && (clicked == this || SwingUtilities.getWindowAncestor(clicked) == this)) {
+                applyFolderFieldPath(true);
+            }
+        }, AWTEvent.MOUSE_EVENT_MASK);
         
         // Splitting option changes
         ActionListener splitListener = e -> {
@@ -1235,22 +1249,40 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         rootFolder = path;
     }
 
-    private void applyFolderFieldPath() {
-        String text = rootFolderField.getText().trim();
-        if (text.isEmpty() || text.equals(rootFolder)) return;
-        File dir = new File(text);
-        if (dir.isDirectory()) {
-            setRootFolder(dir.getAbsolutePath());
-            rootFolderField.setForeground(UIManager.getColor("TextField.foreground"));
-            rootFolderField.setText(rootFolder);
+    /**
+     * Makes the folder written in the Location field the current one.
+     *
+     * @param flagInvalid show the text as an error when it is not a folder; false while
+     *        the text may still be incomplete
+     */
+    private void applyFolderFieldPath(boolean flagInvalid) {
+        // The folder of a running batch is not swapped under it (the field is read-only
+        // during a run; this covers anything that still reaches here).
+        if (inputsLocked) return;
+        String text = rootFolderField.getText();
+        if (text.isBlank()) return;
+        File dir = LocationText.folder(text);
+        if (dir == null) {
+            if (flagInvalid) {
+                rootFolderField.setForeground(UIManager.getColor("TextField.errorForeground") != null
+                    ? UIManager.getColor("TextField.errorForeground") : Color.RED);
+            }
+            return;
+        }
+        String path = dir.getAbsolutePath();
+        if (!path.equals(rootFolder)) {
+            setRootFolder(path);
             // New source folder: drop the stale run log so updatePreview() can
             // show the settings preview for the freshly selected input again.
             logShowsProcessingResults = false;
             updateInputFilesPane();
             updatePreview();
-        } else {
-            rootFolderField.setForeground(UIManager.getColor("TextField.errorForeground") != null
-                ? UIManager.getColor("TextField.errorForeground") : Color.RED);
+        }
+        rootFolderField.setForeground(UIManager.getColor("TextField.foreground"));
+        // The text is tidied (quotes, spaces, relative path) only once the user is done
+        // with it: rewriting it under a caret that may still be typing would lose input.
+        if (flagInvalid && !text.equals(rootFolder)) {
+            rootFolderField.setText(rootFolder);
         }
     }
 
@@ -1621,6 +1653,8 @@ public final class MangaPagesSplitterUI extends JFrame implements ProcessingList
         startButton.setEnabled(!processing);
         cancelButton.setEnabled(processing);
         browseButton.setEnabled(!processing);
+        // The folder of a running batch cannot be changed, by button or by typing.
+        rootFolderField.setEditable(!processing);
         
         // Disable configuration while processing
         autoDetectRadio.setEnabled(!processing);
