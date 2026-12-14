@@ -27,6 +27,27 @@ class BatchOptionsTest {
     }
 
     @Test
+    void resizingIsOffByDefaultAndItsSettingsAreValidated() {
+        BatchOptions defaults = valid().build();
+        assertEquals(0, defaults.resizeHeight());
+        assertEquals(85, defaults.jpegQuality());
+        assertFalse(defaults.convertPngToJpeg());
+
+        BatchOptions o = valid().resizeHeight(1680).jpegQuality(70).convertPngToJpeg(true).build();
+        assertEquals(1680, o.resizeHeight());
+        assertEquals(70, o.jpegQuality());
+        assertTrue(o.convertPngToJpeg());
+        assertEquals(400, valid().resizeHeight(400).build().resizeHeight());
+        assertEquals(10000, valid().resizeHeight(10000).build().resizeHeight());
+
+        assertThrows(IllegalArgumentException.class, () -> valid().resizeHeight(399).build());
+        assertThrows(IllegalArgumentException.class, () -> valid().resizeHeight(10001).build());
+        assertThrows(IllegalArgumentException.class, () -> valid().resizeHeight(-1).build());
+        assertThrows(IllegalArgumentException.class, () -> valid().jpegQuality(49).build());
+        assertThrows(IllegalArgumentException.class, () -> valid().jpegQuality(101).build());
+    }
+
+    @Test
     void blankRootFolderIsRejected() {
         assertThrows(IllegalArgumentException.class, () -> BatchOptions.builder().rootFolder("  ").build());
     }

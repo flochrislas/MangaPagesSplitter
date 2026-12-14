@@ -63,6 +63,42 @@ public final class PageTransform {
     }
 
     /**
+     * Redraws a page the way its EXIF {@code orientation} (1 to 8) says it is meant
+     * to be displayed. Returns {@code img} itself for 1 and for unknown values.
+     */
+    public static BufferedImage orient(BufferedImage img, int orientation) {
+        int w = img.getWidth();
+        int h = img.getHeight();
+        AffineTransform t = switch (orientation) {
+            case 2 -> new AffineTransform(-1, 0, 0, 1, w, 0);    // mirrored left-right
+            case 3 -> new AffineTransform(-1, 0, 0, -1, w, h);   // upside down
+            case 4 -> new AffineTransform(1, 0, 0, -1, 0, h);    // mirrored top-bottom
+            case 5 -> new AffineTransform(0, 1, 1, 0, 0, 0);     // transposed
+            case 6 -> new AffineTransform(0, 1, -1, 0, h, 0);    // needs 90 degrees clockwise
+            case 7 -> new AffineTransform(0, -1, -1, 0, h, w);   // transverse
+            case 8 -> new AffineTransform(0, -1, 1, 0, 0, w);    // needs 90 degrees counter-clockwise
+            default -> null;
+        };
+        if (t == null) {
+            return img;
+        }
+        boolean swapped = orientation >= 5;
+        int type = img.getType();
+        if (type == BufferedImage.TYPE_CUSTOM || type == BufferedImage.TYPE_BYTE_INDEXED
+                || type == BufferedImage.TYPE_BYTE_BINARY) {
+            type = img.getColorModel().hasAlpha() ? BufferedImage.TYPE_INT_ARGB : BufferedImage.TYPE_INT_RGB;
+        }
+        BufferedImage upright = new BufferedImage(swapped ? h : w, swapped ? w : h, type);
+        Graphics2D g = upright.createGraphics();
+        try {
+            g.drawImage(img, t, null);
+        } finally {
+            g.dispose();
+        }
+        return upright;
+    }
+
+    /**
      * Cuts a spread into two pages at {@code splitX} (or at width / 2 when
      * {@code splitX} is not a valid column). The first element is the first page
      * in reading order: the right half for Japanese, the left half for Western.
